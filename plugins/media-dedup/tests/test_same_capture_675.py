@@ -103,7 +103,8 @@ def hevc_item(src, w, h, x, y, tmp_mp4):
     return _extract_mp4(tmp_mp4)
 
 
-def build_heif(path, primary_grid, aux_grid=None, aux_simple=None):
+def build_heif(path, primary_grid, aux_grid=None, aux_simple=None,
+               ipma_ver=0, ipma_flags=0):
     """Build a real HEIF container: primary tile grid (plus optional auxiliary
     stream group and/or simple auxiliary item), the iPhone 17 multi-group shape.
     primary_grid: dict(id, tiles=[(iid,data,w,h,hvcc)], rows, cols, w, h).
@@ -133,17 +134,27 @@ def build_heif(path, primary_grid, aux_grid=None, aux_simple=None):
         return len(props)
 
     assoc = []
+    grid_irot = {(primary_grid["id"]): primary_grid.get("irot")}
+    if aux_grid:
+        grid_irot[aux_grid["id"]] = aux_grid.get("irot")
     for iid, data, w, h, hv, typ in all_items:
         if typ == "grid":
-            isp = add(fullbox("ispe", 0, 0, struct.pack(">II", w, h)))
-            assoc.append((iid, [isp]))
+            props_for = [add(fullbox("ispe", 0, 0, struct.pack(">II", w, h)))]
+            if grid_irot.get(iid) is not None:
+                props_for.append(add(fullbox("irot", 0, 0, bytes([grid_irot[iid]]))))
+            assoc.append((iid, props_for))
         else:
             hc = add(box("hvcC", hv))
             isp = add(fullbox("ispe", 0, 0, struct.pack(">II", w, h)))
             assoc.append((iid, [hc, isp]))
     ipco = box("ipco", b"".join(props[i] for i in sorted(props)))
-    entries = b"".join(struct.pack(">HB", iid, len(a)) + bytes(a) for iid, a in assoc)
-    ipma = fullbox("ipma", 0, 0, struct.pack(">I", len(assoc)) + entries)
+    idsz = 4 if ipma_ver >= 1 else 2
+    entries = b""
+    for iid, a in assoc:
+        entries += iid.to_bytes(idsz, "big") + bytes([len(a)])
+        for idx in a:
+            entries += (idx | 0x8000 if ipma_flags & 1 else idx).to_bytes(2 if ipma_flags & 1 else 1, "big")
+    ipma = fullbox("ipma", ipma_ver, ipma_flags, struct.pack(">I", len(assoc)) + entries)
     iprp = box("iprp", ipco + ipma)
 
     def make_meta(base):
@@ -171,7 +182,7 @@ def maker_notes(cid):
 
 
 def apple_meta(path, cid, dto="2024:05:06 07:08:09", off="-03:00",
-               model="SynthCam", ori=None):
+               model="SynthCam", ori=None, subsec=None):
     mn = path + ".mn.tmp"
     with open(mn, "wb") as fh:
         fh.write(maker_notes(cid))
@@ -179,6 +190,8 @@ def apple_meta(path, cid, dto="2024:05:06 07:08:09", off="-03:00",
             "-DateTimeOriginal=" + dto, "-OffsetTimeOriginal=" + off, "-MakerNotes<=" + mn]
     if ori is not None:
         args.append("-Orientation#=%d" % ori)
+    if subsec is not None:
+        args.append("-SubSecTimeOriginal=%s" % subsec)
     args.append(path)
     try:
         r = run(args)
@@ -244,7 +257,7 @@ class SameCapture675(unittest.TestCase):
         self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
         self.lib = os.path.join(self.tmp, "lib")
         self.out = os.path.join(self.tmp, "out")
-        for sub in ("grp", "rel", "orphan", "rot", "plain"):
+        for sub in ("grp", "rel", "orphan", "rot", "plain", "burst"):
             os.makedirs(os.path.join(self.lib, sub))
 
     def build_group_case(self, root=None):
@@ -330,6 +343,18 @@ class SameCapture675(unittest.TestCase):
         apple_meta(up, "CID-ROT-1", ori=None)
         apple_meta(side, "CID-ROT-1", ori=None)
         return up, side
+
+    def build_burst_case(self, root=None):
+        root = root or self.lib
+        src = os.path.join(self.tmp, "burst_src.png")
+        plasma(src, 37)
+        a = os.path.join(root, "burst", "BURST_A.jpg")
+        b = os.path.join(root, "burst", "BURST_B.jpg")
+        ff("-i", src, "-frames:v", "1", "-q:v", "2", a)
+        ff("-i", src, "-frames:v", "1", "-q:v", "6", b)
+        apple_meta(a, "CID-BURST-1", ori=None, subsec="10")
+        apple_meta(b, "CID-BURST-1", ori=None, subsec="20")
+        return a, b
 
     # ---- 1+2+3: end-to-end scan ------------------------------------------
     def test_group_related_orphan_and_findings(self):
@@ -425,6 +450,50 @@ class SameCapture675(unittest.TestCase):
         c = sl.compare_frames(heic, copy, (240, 320), (180, 240))
         self.assertIsNotNone(c)
         self.assertTrue(c["same"], c)
+        # a transient ffprobe failure must not fall back to the wrong stream or
+        # cache the failure: decode returns None (review/related), then recovers.
+        old_probe = sl.FFPROBE
+        sl.FFPROBE = os.path.join(self.tmp, "missing-ffprobe")
+        sl._HEIF_STREAM_CACHE.clear()
+        try:
+            self.assertIsNone(sl.decode(heic, 240, 320, "rgb24"))
+            self.assertEqual(sl._HEIF_STREAM_CACHE, {})
+        finally:
+            sl.FFPROBE = old_probe
+            sl._HEIF_STREAM_CACHE.clear()
+        self.assertIsNotNone(sl.decode(heic, 240, 320, "rgb24"))
+
+    def test_burst_guard_gate_stays_related(self):
+        a, b = self.build_burst_case()
+        r = scan_lib(self.lib, self.out)
+        self.assertEqual(r.returncode, 0, r.stderr[-1000:])
+        plan = plan_of(self.out)
+        self.assertFalse(any({os.path.basename(m["path"]) for m in g["members"]}
+                             == {"BURST_A.jpg", "BURST_B.jpg"} for g in plan["groups"]))
+        rels = [r for r in plan["related"]
+                if {os.path.basename(r["a"]), os.path.basename(r["b"])}
+                == {"BURST_A.jpg", "BURST_B.jpg"}]
+        self.assertEqual(len(rels), 1, plan["related"])
+        self.assertIn("separate shots", rels[0]["why"])
+        self.assertTrue(rels[0]["why"].startswith("same capture ID but visually different"))
+
+    def test_heif_ipma_flags_and_irot(self):
+        src = os.path.join(self.tmp, "ipma_src.png")
+        plasma(src, 41, "160x60")
+        tiles = []
+        for i, x in enumerate((0, 80), 1):
+            hv, data = hevc_item(src, 80, 60, x, 0, os.path.join(self.tmp, "ip%d.mp4" % i))
+            tiles.append((i, data, 80, 60, hv))
+        for ver, flags in ((0, 0), (0, 1), (1, 0), (1, 1)):
+            path = os.path.join(self.tmp, "ipma_%d_%d.heic" % (ver, flags))
+            build_heif(path, {"id": 10, "tiles": tiles, "rows": 1, "cols": 2,
+                              "w": 160, "h": 60, "irot": 3},
+                       ipma_ver=ver, ipma_flags=flags)
+            info = sl._heif_parse(path)
+            self.assertIsNotNone(info, "ipma v%d flags%d" % (ver, flags))
+            self.assertEqual(info["grid"]["tiles"], [1, 2])
+            self.assertEqual(sl.image_orientation(path), 6,  # irot 3 = 90 CW
+                             "ipma v%d flags%d" % (ver, flags))
 
     # ---- 4: opt-in merge metadata path -----------------------------------
     def test_merge_metadata_opt_in_and_undo(self):

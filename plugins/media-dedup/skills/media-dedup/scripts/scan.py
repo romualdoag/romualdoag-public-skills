@@ -3033,25 +3033,54 @@ def _rot_dims(dims, rot):
     return (dims[1], dims[0]) if odd else dims
 
 
-def _same_capture_confirm(A, B):
+def _same_capture_confirm(A, B, skip_rot0=False):
     """(verdict, evidence/why) for a same-capture candidate pair.
 
-    Tries the existing tile/local-detail comparison (simlib.compare_frames) and,
-    when one copy lost its orientation, the same check with the candidate rotated
-    90/180/270 degrees. Returns ("same", evidence) only when a comparison confirms
-    the same picture, else ("related", why)."""
+    Applies the existing cheap gates first (burst guard + pHash band, evaluated
+    on the rotated candidate when needed) and then the existing tile/local-detail
+    comparison (simlib.compare_frames), trying 90/180/270-degree rotations for a
+    copy whose orientation was lost. Returns ("same", evidence) only when the
+    existing perceptual check confirms the same picture, else ("related", why)."""
     dims_a, dims_b = (A.get("w") or 0, A.get("h") or 0), (B.get("w") or 0, B.get("h") or 0)
     if not (dims_a[0] and dims_a[1] and dims_b[0] and dims_b[1]):
         return "related", "same capture ID but image dimensions unknown (visual check not possible)"
+    if burst_guard(A, B):
+        return "related", (f"same capture ID but visually different: separate shots "
+                           f"(capture times {A['dto']}.{A['subsec']} vs "
+                           f"{B['dto']}.{B['subsec']}) - burst or retake")
     aspect_a = dims_a[0] / dims_a[1]
     best = None
     aspect_bad = False
     decode_failed = False
-    for rot in (0, 90, 180, 270):
+    rots = (90, 180, 270) if skip_rot0 else (0, 90, 180, 270)
+
+    def _phash(u, rot):
+        if rot == 0 and (u.get("feat") or {}).get("img"):
+            return u["feat"]["img"][0]
+        g = sl.decode(u["path"], 32, 32, "gray", rot=rot)
+        return sl.phash_from(g) if g else None
+
+    pa = _phash(A, 0)
+    for rot in rots:
         rb = _rot_dims(dims_b, rot)
         aspect_b = rb[0] / rb[1]
         if abs(aspect_a - aspect_b) > 0.02 * max(aspect_a, aspect_b):
             aspect_bad = True
+            continue
+        pb = _phash(B, rot)
+        if pa is None or pb is None:
+            decode_failed = True
+            continue
+        d = sl.ham(pa, pb)
+        if d > sl.SAME_PHASH:
+            # existing _image_gates band: >12 bits is a different picture,
+            # SAME_PHASH < d <= 12 is only a similar picture (related, never same)
+            detail = (f"similar picture (pHash {d})" if d <= 12
+                      else f"pHash {d} away (different picture)")
+            detail = detailsuffix(detail, rot)
+            rank = (999, float(d), 999.0)
+            if best is None or rank < best[0]:
+                best = (rank, detail)
             continue
         try:
             c = sl.compare_frames(A["path"], B["path"], dims_a, dims_b, rot_b=rot)
@@ -3062,7 +3091,7 @@ def _same_capture_confirm(A, B):
             continue
         if c.get("same"):
             ev = (f"same capture (ContentIdentifier match, same DateTimeOriginal+offset, "
-                  f"same camera model); tiles max {c['max_tile']} mean {c['mean']} "
+                  f"same camera model); pHash {d}, tiles max {c['max_tile']} mean {c['mean']} "
                   f"bias {c['bias']} @ {c['size']}, local detail {c['local']} @ {c['local_size']}")
             if rot:
                 ev += f" (copy rotated {rot} deg to match)"
@@ -4129,10 +4158,30 @@ def _main():
         for x, y in sorted(cand_pairs):
             if x == y:
                 continue
-            v, why = _same_capture_confirm(units[x], units[y])
+            existing = verdicts.get((x, y))
+            if existing and existing[0] == "same":
+                # already confirmed same by the normal perceptual path: keep its
+                # evidence, just record the same-capture class (no re-decode).
+                sc_pairs.add((x, y))
+                if "same capture" not in existing[1]:
+                    verdicts[(x, y)] = ("same", existing[1] + (
+                        "; same capture (ContentIdentifier match, same "
+                        "DateTimeOriginal+offset, same camera model)"))
+                continue
+            v, why = _same_capture_confirm(units[x], units[y], skip_rot0=existing is not None)
             if v == "same":
                 verdicts[(x, y)] = ("same", why)
                 sc_pairs.add((x, y))
+            elif existing is not None:
+                # never demote an existing verdict with a weaker retry; a pair
+                # already related stays related, a gate-"different" pair becomes
+                # related (same-ID pairs are never silently dropped)
+                if existing[0] == "related":
+                    if "same capture" not in existing[1]:
+                        verdicts[(x, y)] = ("related", "same capture ID but visually different: "
+                                            + existing[1])
+                elif existing[0] == "different":
+                    verdicts[(x, y)] = ("related", why)
             else:
                 verdicts[(x, y)] = ("related", why)
 
@@ -4190,8 +4239,9 @@ def _main():
             group_of[r] = gn
         if len(ids) < 2:
             continue
-        is_sc = any((min(r1, r2), max(r1, r2)) in sc_pairs
-                    for r1 in group for r2 in group if r1 != r2)
+        sc_reps = {r for r in group if any((min(r, o), max(r, o)) in sc_pairs
+                                           for o in group if o != r)}
+        is_sc = bool(sc_reps)
         ranked, use_rate = rank_group([units[i] for i in ids], a["ref"], same_capture=is_sc)
         keep = ranked[0]
         kr = rep(idx[keep["path"]])
@@ -4217,7 +4267,8 @@ def _main():
             if u is not keep and not is_ref:
                 loser_flags[u["path"]] = u
             findings = []
-            if is_sc and not u is keep:
+            mbr_sc = rep(i) in sc_reps
+            if is_sc and mbr_sc and not u is keep:
                 # Extension mismatch finding: JPEG bytes in a .heic file name (the
                 # Google Photos low-res copy this class exists for), with the
                 # Takeout googlePhotosOrigin explanation when the sidecar has it.
@@ -4242,7 +4293,7 @@ def _main():
                    "gps": u["gps"], "transcoded": u["transcoded"], "make": u["make"],
                    "sidecars": u["sidecars"], "live": u["live"], "root": u["root"],
                    "sidecar_people": u["sidecar_people"]}
-            if is_sc:
+            if mbr_sc:
                 mbr["same_capture"] = True
             if findings:
                 mbr["findings"] = findings

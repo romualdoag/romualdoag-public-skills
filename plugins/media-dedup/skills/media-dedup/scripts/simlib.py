@@ -333,6 +333,9 @@ def _heif_parse_meta(path, meta):
                     props_ordered.append(prop)
             if ipma is not None and len(ipma) >= 8:
                 ver = ipma[0]
+                # flags bit 0 selects 15-bit property_index (2 bytes) vs 7-bit (1 byte);
+                # version selects the item_ID width (16-bit for v0, 32-bit for v1+).
+                wide_idx = bool(int.from_bytes(ipma[1:4], "big") & 1)
                 count = _be(ipma, 4, 4)
                 q = 8
                 for _ in range(count):
@@ -345,7 +348,7 @@ def _heif_parse_meta(path, meta):
                     q += 1
                     assoc = []
                     for _a in range(ac):
-                        if ver >= 1:
+                        if wide_idx:
                             if q + 2 > len(ipma):
                                 break
                             idx = _be(ipma, q, 2) & 0x7FFF
@@ -465,12 +468,19 @@ def _heif_stream_map(path):
     if key in _HEIF_STREAM_CACHE:
         return _HEIF_STREAM_CACHE[key]
     out = {}
+    ok = False
     try:
         r = subprocess.run([FFPROBE, "-v", "error", "-show_streams", "-show_stream_groups",
                             "-of", "json", path], capture_output=True, timeout=120)
-        data = json.loads(r.stdout.decode("utf-8", "replace") or "{}")
+        if r.returncode == 0:
+            data = json.loads(r.stdout.decode("utf-8", "replace") or "{}")
+            ok = True
+        else:
+            data = {}
     except (OSError, ValueError, subprocess.TimeoutExpired):
         data = {}
+    if not ok:
+        return {}  # transient ffprobe failure: never cache, retry next decode
     for st in data.get("streams") or []:
         raw = st.get("id")
         iid = None
@@ -485,9 +495,10 @@ def _heif_stream_map(path):
             continue
         out[iid] = {"index": st.get("index"), "width": st.get("width"),
                     "height": st.get("height")}
-    if len(_HEIF_STREAM_CACHE) >= _HEIF_CACHE_MAX:
-        _HEIF_STREAM_CACHE.clear()
-    _HEIF_STREAM_CACHE[key] = out
+    if out:
+        if len(_HEIF_STREAM_CACHE) >= _HEIF_CACHE_MAX:
+            _HEIF_STREAM_CACHE.clear()
+        _HEIF_STREAM_CACHE[key] = out
     return out
 
 
@@ -586,6 +597,11 @@ def _decode_cmds(path, w, h, pix, t=None, length=None, times=False, rot=0):
         if info:
             ops = _heif_orientation_ops(info.get("orientation"))
             in_args, graph, label = _heif_still_args(path, w, h, "")
+            if info.get("grid") or info.get("multi"):
+                # Never fall back to ffmpeg's default stream for a grid/multi-stream
+                # HEIC: that is a tile or an auxiliary image, not the primary picture.
+                if not graph and not in_args:
+                    return None, None
             if graph:
                 one += ["-filter_complex", graph + "[heifout]", "-map", "[heifout]"]
             elif in_args:
@@ -612,6 +628,8 @@ def _run_pipeline(path, w, h, pix, t=None, length=None, timeout=600, times=False
     """Raw frames (bytes); with times=True (bytes, [absolute time of each frame])."""
     fail = (b"", []) if times else b""
     one, two = _decode_cmds(path, w, h, pix, t, length, times, rot=rot)
+    if not one or not two:
+        return fail
     # stage-1 log goes to a file, not a pipe: nobody drains it while p2 runs
     log = tempfile.TemporaryFile() if times else subprocess.DEVNULL
     try:
@@ -889,6 +907,8 @@ def native_size(path, t=None):
         if info:
             ops = _heif_orientation_ops(info.get("orientation"))
             in_args, graph, _label = _heif_still_args(path, 0, 0, "")
+            if (info.get("grid") or info.get("multi")) and not graph and not in_args:
+                return None
             if graph:
                 if ops:
                     graph += "," + ops
