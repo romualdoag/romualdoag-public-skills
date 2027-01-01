@@ -13,6 +13,7 @@ Order (the first difference decides; later steps only break ties):
 | 1 | Under a `--reference` folder | yes | "not under a --reference folder" |
 | 2 | Pixels (width x height) | more | "fewer pixels A < B" |
 | 3 | Bit depth | higher | "lower bit depth" |
+| 3b | Same-capture format (only in a same-capture group: real HEIC/HEIF beats JPEG, JPEG bytes in `.heic` rank last) | original format | "not the original capture format (JPEG bytes in .heic / low-res copy)" |
 | 4 | Camera original (not re-encoded by a service/tool: Google, WhatsApp, Telegram, ffmpeg/Lavf, HandBrake, YouTube in the encoder tags) | original | "re-encoded by a service/tool (not the camera original)" |
 | 5 | Capture date present (embedded EXIF or a parseable sidecar timestamp) | present | "no capture date (the other copy is dated)" |
 | 6 | Codec class, from the real file type (exiftool `FileType`), not the extension | higher | "lower codec class" |
@@ -95,9 +96,20 @@ restores it.
    and the WA-named copy wins - step 11 already resolves this case. The invented `:00`
    capture time itself is still dropped at organize time (see the media-organize
    skill's date-sources reference); keeper only picks which copy survives.
+10. **Same-capture copy (DEDUP-SAME-CAPTURE #675).** A full-resolution HEIC original
+    (5712x4284, real HEIC/HEIF) vs a Google Photos low-res JPEG-in-`.heic` copy
+    (1536x2048, `googlePhotosOrigin: mobileUpload / IOS_PHONE`): the copy loses at step
+    2 ("fewer pixels 1536x2048 < 5712x4284") and, if resolutions ever tie, at 3b
+    (JPEG bytes in `.heic` rank last). Its Takeout JSON people/GPS/description are
+    reported as metadata hints and merged into `<keeper>.xmp` only with
+    `--merge-metadata`; its Live motion video travels with the quarantined copy and
+    the plan reports when that motion video is byte-identical to the keeper's.
 
 ## Limits
 
+- Step 3b applies only to groups confirmed by the same-capture class (same Apple
+  `ContentIdentifier` + `DateTimeOriginal(+offset)` + camera model, confirmed by the
+  perceptual check); all other groups keep the D01 order unchanged.
 - Step 7 is group-level on purpose: a pairwise bitrate rule is not transitive and made the
   keeper depend on order.
 - Metadata is merged only when `--merge-metadata` is asked for: people/face tags,

@@ -5,7 +5,7 @@ license: MIT
 compatibility: Any agent that can run shell commands. Requires python3 (3.9+), ffmpeg/ffprobe and exiftool; ffmpeg able to read HEIC is recommended. scripts/check_prereqs.sh checks them.
 metadata:
   author: romualdoag
-  version: "2.0.17"
+  version: "2.0.18"
   repository: https://github.com/romualdoag/romualdoag-public-skills
 ---
 
@@ -161,6 +161,13 @@ Open `PLAN_DIR/report.html` (or show `summary.txt` + `report.csv`). Explain the 
   related pair of exact classes with >1 member is one compact class-pair record (`class_pair`,
   `pair_count`, `members_a`, `members_b`) naming every file; 1-a-1 pairs stay per-file. Offer
   to look; user may keep/handle by hand.
+- **same capture** - stills with the same Apple `ContentIdentifier`, `DateTimeOriginal`
+  (+offset) and camera model join `same` only after the perceptual check confirms the same
+  picture (resize/rotation/format allowed; rotation fallback); a failed visual pair stays
+  `related`, orphans are never flagged. Groups carry `same_capture: true`, keeper keeps the
+  larger/original format (HEIC over JPEG-in-`.heic`), loser's Live motion moves with it,
+  findings report the extension mismatch (`googlePhotosOrigin`) and identical Live motion;
+  hints/report always, `--merge-metadata` opt-in; `summary.txt` adds `same-capture low-res copies: N groups (M files, X GB)`.
 
 In each exact/same group: green = keeper, red = goes to quarantine, with the **reason** each
 loser lost (e.g. "fewer pixels 1600x1200 < 4032x3024", "re-encoded by a service/tool (not the
@@ -270,6 +277,8 @@ Read-only scan; dry run by default; whole-group refusal on any stale file (size,
   x1.03); a second soundtrack mixed 12 dB under the original passes on
   synthetic speech (safe direction kept: real clips reject 8/8). Full numbers in
   [references/thresholds.md](references/thresholds.md).
+- HEIC stills use a HEIF parser (primary item/Tile Grid, `irot`/Exif orientation):
+  multi-stream iPhone 17 HEICs use the primary Grid, not a tile/auxiliary stream.
 
 ## Exit codes
 

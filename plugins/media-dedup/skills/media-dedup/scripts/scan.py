@@ -120,7 +120,7 @@ try:
 except ImportError:  # pragma: no cover - very old Pythons
     _BrokenPool = ()
 
-CACHE_VERSION = 5  # 4: two-stage decode (exact chroma), 9 video pHash points; 5: video durations
+CACHE_VERSION = 6  # 4: two-stage decode (exact chroma), 9 video pHash points; 5: video durations; 6: HEIF primary item/Tile Grid + irot/Exif orientation decode
 #                    exiftool could not parse (MKV on exiftool 13.25) were 0 -> cached pHashes all frame 0
 # Verdict cache version: coupled to CACHE_VERSION and to every threshold that feeds a
 # verdict, so a threshold bump or fingerprint change can never serve stale verdicts.
@@ -662,8 +662,14 @@ def build_units(files):
 
 
 def live_cid(m):
-    """Apple ContentIdentifier of an exiftool row, or None."""
+    """Apple ContentIdentifier (or MediaGroupUUID fallback) for Live pairing, or None."""
     v = ml.tag(m, "ContentIdentifier", "MediaGroupUUID")
+    return str(v) if v not in (None, "") else None
+
+
+def content_identifier(m):
+    """Strict Apple ContentIdentifier (no MediaGroupUUID fallback) for same-capture."""
+    v = ml.tag(m, "ContentIdentifier")
     return str(v) if v not in (None, "") else None
 
 
@@ -1106,12 +1112,36 @@ def describe(u, meta):
         w = h = 0
     orient = ml.tag(m, "Orientation")
     rot = ml.tag(m, "Rotation")
-    if (str(orient) in ("5", "6", "7", "8")) or (str(rot) in ("90", "270", "-90")):
+    swapped = (str(orient) in ("5", "6", "7", "8")) or (str(rot) in ("90", "270", "-90"))
+    if ext(u["path"]) in ("heic", "heif"):
+        # HEIC/HEIF displayed orientation is owned by simlib (irot property takes
+        # precedence over Exif Orientation); a JPEG-in-.heic copy has no HEIF
+        # container, falls back to the ExifTool tags above.
+        try:
+            ho = sl.image_orientation(u["path"])
+        except Exception:
+            ho = None
+        if ho:
+            swapped = ho in (5, 6, 7, 8)
+    if swapped:
         w, h = h, w
     dur = media_duration(m)
     if not dur and ext(u["path"]) in ml.VIDEO_EXT:
         dur = ffprobe_duration(u["path"])
-    dto = ml.parse_dt(ml.tag(m, "ExifIFD:DateTimeOriginal", "DateTimeOriginal", "Keys:CreationDate"))
+    dto_raw = ml.tag(m, "ExifIFD:DateTimeOriginal", "DateTimeOriginal", "Keys:CreationDate")
+    dto = ml.parse_dt(dto_raw)
+    # capture_offset: only DateTimeOriginal's own offset / OffsetTimeOriginal
+    # (used by same-capture key); dto_offset keeps the broader fallback for the
+    # rest of the pipeline (OffsetTimeDigitized/OffsetTime describe writer clock).
+    cap_off = dto[1] if dto else None
+    if cap_off is None:
+        cap_off = _offset_minutes(ml.tag(
+            m, "ExifIFD:OffsetTimeOriginal", "OffsetTimeOriginal"))
+    dto_off = cap_off
+    if dto_off is None:
+        dto_off = _offset_minutes(ml.tag(
+            m, "ExifIFD:OffsetTimeDigitized", "OffsetTimeDigitized",
+            "ExifIFD:OffsetTime", "OffsetTime"))
     u.update({
         "w": w, "h": h, "pixels": w * h, "duration": dur,
         "codec": str(ml.tag(m, "CompressorID", "VideoCodec", "FileType") or ""),
@@ -1120,7 +1150,9 @@ def describe(u, meta):
         "transcoded": ml.is_transcoded(m),
         "make": str(ml.tag(m, "Make") or ""), "model": str(ml.tag(m, "Model") or ""),
         "dto": dto[0].isoformat(sep=" ") if dto else "",
+        "dto_offset": dto_off, "capture_offset": cap_off,
         "subsec": str(ml.tag(m, "SubSecTimeOriginal") or ""),
+        "cid": live_cid(m), "content_identifier": content_identifier(m),
         "gps": bool(ml.tag(m, "GPSLatitude")),
         "meta_score": sum(bool(x) for x in (dto, ml.tag(m, "GPSLatitude"), ml.tag(m, "Make"),
                                              ml.tag(m, "Model"), ml.tag(m, "LensModel"))),
@@ -1128,6 +1160,17 @@ def describe(u, meta):
         "sidecar_people": False,
     })
     describe_sidecars(u)
+
+
+def _offset_minutes(v):
+    """'−03:00' / '+0530' / '-3' -> signed offset in minutes, else None."""
+    if v is None:
+        return None
+    m = re.match(r"^\s*([+-])(\d{1,2})(?::?(\d{2}))?\s*$", str(v))
+    if not m:
+        return None
+    sign = -1 if m.group(1) == "-" else 1
+    return sign * (int(m.group(2)) * 60 + int(m.group(3) or 0))
 
 
 def describe_sidecars(u):
@@ -1157,6 +1200,8 @@ def features(u, cache, min_age_s=0):
     if u["kind"] == "image":
         h = sl.image_hashes(u["path"])
         f = {"img": list(h) if h else None}
+        if f["img"] is None and ext(u["path"]) in ("heic", "heif") and sl.heif_undecodable(u["path"]):
+            f["heif_undecodable"] = True
     else:
         vh = sl.video_hashes(u["path"], u["duration"])
         f = {"vid": [list(x) if x else None for x in vh]}
@@ -2397,6 +2442,39 @@ def _json_people_names(data):
     return names
 
 
+def _origin_leaves(v):
+    out = []
+    if isinstance(v, dict):
+        for _k, vv in v.items():
+            out.extend(_origin_leaves(vv))
+    elif isinstance(v, (list, tuple)):
+        for x in v:
+            out.extend(_origin_leaves(x))
+    elif isinstance(v, (str, int, float)) and not isinstance(v, bool):
+        s = str(v).strip()
+        if s and s not in ("0", "None"):
+            out.append(s)
+    return out
+
+
+def _takeout_origin(data):
+    """Human form of Takeout's `googlePhotosOrigin` (e.g. mobileUpload / IOS_PHONE,
+    thirdPartyApp: Apple Data and Privacy), or None when absent."""
+    g = data.get("googlePhotosOrigin") if isinstance(data, dict) else None
+    if not isinstance(g, dict):
+        return None
+    parts = []
+    for key, val in g.items():
+        leaves = _origin_leaves(val)
+        if not leaves:
+            parts.append(str(key))
+        elif str(key) == "thirdPartyApp":
+            parts.append(f"{key}: {' / '.join(leaves)}")
+        else:
+            parts.append(f"{key} / {' / '.join(leaves)}")
+    return "; ".join(parts) if parts else None
+
+
 def _xmp_clean_value(v):
     s = html.unescape(v or "")
     return " ".join(s.split())
@@ -2553,6 +2631,7 @@ def _sidecar_content(path):
                 "people": _json_people_names(data),
                 "gps": _takeout_geo(data),
                 "date": _takeout_date(data),
+                "origin": _takeout_origin(data),
             }
         with open(path, encoding="utf-8", errors="replace") as f:
             text = f.read(SIDECAR_MAX_READ)
@@ -2867,25 +2946,44 @@ def _unit_in_takeout_trash(u):
     return ml.in_takeout_trash(u.get("path"), u.get("root"))
 
 
-def keeper_sort_key(u, refs, use_rate):
+def same_capture_format_rank(u):
+    """Original-capture format preference for a same-capture group (#675): a real
+    HEIC/HEIF wins over a JPEG, and JPEG bytes in a .heic file (Google Photos
+    low-res copy) rank last. Only consulted when the group is a same-capture
+    class; normal groups keep the existing keeper order unchanged."""
+    if u.get("kind") != "image":
+        return 0
+    real = real_image_ext(u)
+    extp = ext(u.get("path", ""))
+    if extp in ("heic", "heif") and real in ("jpg", "jpeg"):
+        return 0
+    if real in ("heic", "heif"):
+        return 2
+    return 1
+
+
+def keeper_sort_key(u, refs, use_rate, same_capture=False):
     """Ascending tuple: sorted(units, key=...) puts the keeper FIRST. Most important first;
     bigger-is-better values are negated, so only older date and path compare ascending."""
     ts = capture_ts(u)
     has_date = bool(u["dto"]) or bool(u.get("sidecar_date"))
     return (_unit_in_takeout_trash(u), -is_reference(u, refs), -u["pixels"], -u["bitdepth"],
+            -(same_capture_format_rank(u) if same_capture else 0),
             -(not u["transcoded"]), -has_date, -codec_class(u),
             -(rate(u) if use_rate else 0), -bool(u["live"]), -len(info_fields(u)),
             -meta_richness(u), ts is None, ts or 0.0, has_counter_suffix(u["path"]), pathkey(u))
 
 
-KEY_NAMES = ["Takeout trash", "reference", "pixels", "bit depth", "camera original",
-             "capture date present", "codec class", "bitrate/size", "Live Photo", "metadata",
-             "metadata", "capture date", "capture date", "source name", "path"]
+KEY_NAMES = ["Takeout trash", "reference", "pixels", "bit depth", "same-capture format",
+             "camera original", "capture date present", "codec class", "bitrate/size",
+             "Live Photo", "metadata", "metadata", "capture date", "capture date",
+             "source name", "path"]
 
 
-def keeper_compare(win, lose, refs, use_rate):
+def keeper_compare(win, lose, refs, use_rate, same_capture=False):
     """(component, reason) for the first component where `lose` lost to `win`."""
-    ka, kb = keeper_sort_key(win, refs, use_rate), keeper_sort_key(lose, refs, use_rate)
+    ka = keeper_sort_key(win, refs, use_rate, same_capture=same_capture)
+    kb = keeper_sort_key(lose, refs, use_rate, same_capture=same_capture)
     for n, (x, y) in enumerate(zip(ka, kb)):
         if x != y:
             name = KEY_NAMES[n]
@@ -2897,6 +2995,7 @@ def keeper_compare(win, lose, refs, use_rate):
         "reference": "not under a --reference folder",
         "pixels": f"fewer pixels {lose['w']}x{lose['h']} < {win['w']}x{win['h']}",
         "bit depth": f"lower bit depth {lose['bitdepth']} < {win['bitdepth']}",
+        "same-capture format": "not the original capture format (JPEG bytes in .heic / low-res copy)",
         "camera original": "re-encoded by a service/tool (not the camera original)",
         "capture date present": "no capture date (the other copy is dated)",
         "codec class": f"lower codec class {codec_class(lose)} < {codec_class(win)} "
@@ -2915,10 +3014,156 @@ def keeper_compare(win, lose, refs, use_rate):
     return name, reasons[name]
 
 
-def rank_group(group_units, refs):
+def rank_group(group_units, refs, same_capture=False):
     """Deterministic order, best keeper first. Returns (ranked, use_rate)."""
     use_rate = same_codec_group(group_units)
-    return sorted(group_units, key=lambda u: keeper_sort_key(u, refs, use_rate)), use_rate
+    return sorted(group_units,
+                  key=lambda u: keeper_sort_key(u, refs, use_rate, same_capture=same_capture)), use_rate
+
+
+# ------------------------------------------------------------------ same-capture class (#675)
+# Apple ContentIdentifier + DateTimeOriginal(+offset) + camera model identifies two
+# stills taken by the same capture (a HEIC original and a Google Photos low-res
+# JPEG-in-.heic copy). Metadata alone is only a CANDIDATE: the existing perceptual
+# check must confirm the same picture (allowing resize/rotation/format) before the
+# pair is treated as duplicates; a same-ID pair that fails it (edit/crop/burst or a
+# stray collision) is listed as related, never actionable. Orphans (one still with
+# a JPEG-in-.heic name but no same-ID partner) are never candidates at all.
+def _same_capture_key(u):
+    if u.get("kind") != "image":
+        return None
+    # Strict Apple ContentIdentifier when describe() provided it; plain test
+    # dicts that only carry `cid` keep working. A MediaGroupUUID alone is never
+    # enough for same-capture (it identifies a Live pair, not a capture).
+    cid = u["content_identifier"] if "content_identifier" in u else u.get("cid")
+    dto = u.get("dto")
+    model = re.sub(r"\s+", " ", str(u.get("model") or "").strip()).casefold()
+    if not cid or not dto or not model:
+        return None
+    off = u["capture_offset"] if "capture_offset" in u else u.get("dto_offset")
+    return (str(cid), str(dto), off, model)
+
+
+def _rot_dims(dims, rot):
+    try:
+        odd = (int(rot) % 180) == 90
+    except (TypeError, ValueError):
+        odd = False
+    return (dims[1], dims[0]) if odd else dims
+
+
+def _same_capture_confirm(A, B, skip_rot0=False):
+    """(verdict, evidence/why) for a same-capture candidate pair.
+
+    Applies the existing cheap gates first (burst guard + pHash band, evaluated
+    on the rotated candidate when needed) and then the existing tile/local-detail
+    comparison (simlib.compare_frames), trying 90/180/270-degree rotations for a
+    copy whose orientation was lost. Returns ("same", evidence) only when the
+    existing perceptual check confirms the same picture, else ("related", why)."""
+    dims_a, dims_b = (A.get("w") or 0, A.get("h") or 0), (B.get("w") or 0, B.get("h") or 0)
+    if not (dims_a[0] and dims_a[1] and dims_b[0] and dims_b[1]):
+        return "related", "same capture ID but image dimensions unknown (visual check not possible)"
+    if burst_guard(A, B):
+        sa = str(A.get("subsec") or "").strip()
+        sb = str(B.get("subsec") or "").strip()
+        # Only a differing subsecond on BOTH sides is a burst/retake veto. A copy
+        # that lost SubSecTimeOriginal (empty on one side) must still reach the
+        # visual confirmation - the copy is often the Takeout JPEG-in-.heic one.
+        if sa and sb:
+            return "related", (f"same capture ID but visually different: separate shots "
+                               f"(capture times {A['dto']}.{sa} vs {B['dto']}.{sb}) "
+                               f"- burst or retake")
+    aspect_a = dims_a[0] / dims_a[1]
+    best = None
+    aspect_bad = False
+    decode_failed = False
+    rots = (90, 180, 270) if skip_rot0 else (0, 90, 180, 270)
+
+    def _phash(u, rot):
+        if rot == 0 and (u.get("feat") or {}).get("img"):
+            return u["feat"]["img"][0]
+        g = sl.decode(u["path"], 32, 32, "gray", rot=rot)
+        return sl.phash_from(g) if g else None
+
+    pa = _phash(A, 0)
+    for rot in rots:
+        rb = _rot_dims(dims_b, rot)
+        aspect_b = rb[0] / rb[1]
+        if abs(aspect_a - aspect_b) > 0.02 * max(aspect_a, aspect_b):
+            aspect_bad = True
+            continue
+        pb = _phash(B, rot)
+        if pa is None or pb is None:
+            decode_failed = True
+            continue
+        d = sl.ham(pa, pb)
+        if d > sl.SAME_PHASH:
+            # existing _image_gates band: >12 bits is a different picture,
+            # SAME_PHASH < d <= 12 is only a similar picture (related, never same)
+            detail = (f"similar picture (pHash {d})" if d <= 12
+                      else f"pHash {d} away (different picture)")
+            detail = detailsuffix(detail, rot)
+            rank = (999, float(d), 999.0)
+            if best is None or rank < best[0]:
+                best = (rank, detail)
+            continue
+        try:
+            c = sl.compare_frames(A["path"], B["path"], dims_a, dims_b, rot_b=rot)
+        except Exception:
+            c = None
+        if not c:
+            decode_failed = True
+            continue
+        if c.get("same"):
+            ev = (f"same capture (ContentIdentifier match, same DateTimeOriginal+offset, "
+                  f"same camera model); pHash {d}, tiles max {c['max_tile']} mean {c['mean']} "
+                  f"bias {c['bias']} @ {c['size']}, local detail {c['local']} @ {c['local_size']}")
+            if rot:
+                ev += f" (copy rotated {rot} deg to match)"
+            if c.get("dark"):
+                ev += " (dark-frame mean relaxed)"
+            if c.get("local_aligned"):
+                ev += " (local detail aligned)"
+            return "same", ev
+        if c.get("local_veto") and c.get("local") is None:
+            detail = (f"local detail not verified at {c.get('local_size') or 'native size'} "
+                      f"(decode failed)")
+        elif c.get("local_veto"):
+            detail = (f"local detail differs at {c.get('local_size')} "
+                      f"(block {c.get('local')} > {sl.LOCAL_MAX:g})")
+        else:
+            detail = (f"{c.get('bad_tiles')} tile(s) differ (max {c.get('max_tile')}, "
+                      f"mean {c.get('mean')}, tonal bias {c.get('bias')})")
+        rank = (c.get("bad_tiles") if c.get("bad_tiles") is not None else 999,
+                c.get("max_tile") if c.get("max_tile") is not None else 999.0,
+                c.get("mean") if c.get("mean") is not None else 999.0)
+        if best is None or rank < best[0]:
+            best = (rank, detailsuffix(detail, rot))
+    if best is not None:
+        return "related", "same capture ID but visually different: " + best[1]
+    if decode_failed:
+        return "related", "same capture ID but visual check failed (decode failed)"
+    if aspect_bad:
+        return "related", "same capture ID but visually different: different framing/aspect"
+    return "related", "same capture ID but visually different"
+
+
+def detailsuffix(detail, rot):
+    return detail + (f" (after rotating copy {rot} deg)" if rot else "")
+
+
+def _unit_origin(u):
+    """googlePhotosOrigin text from the unit's Takeout JSON sidecar, or None."""
+    for sc in u.get("sidecars") or []:
+        if not str(sc).lower().endswith(".json"):
+            continue
+        try:
+            kind, content = _sidecar_content(sc)
+        except Exception:
+            continue
+        if kind == "json" and content and content.get("origin"):
+            return content["origin"]
+    return None
 
 
 # ------------------------------------------------------------------ related report
@@ -3918,6 +4163,70 @@ def _main():
             pool.shutdown()
         t_phase["videos"] = _now() - t0
 
+    # ---- same-capture class (#675): metadata candidates (same Apple ContentIdentifier,
+    # same DateTimeOriginal+offset, same camera model) must be CONFIRMED by the existing
+    # perceptual check (resize/rotation/format allowed) before they count as duplicates.
+    # A same-ID pair that fails the visual check stays related (never actionable).
+    sc_pairs = set()
+    if not a["exact_only"]:
+        # Bucket by (ContentIdentifier, DateTimeOriginal, camera model); the UTC
+        # offset is required to MATCH when both sides have one, but a Takeout copy
+        # that lost OffsetTimeOriginal (+/-hh:mm) still becomes a candidate and
+        # the visual check decides. Two non-null different offsets are rejected.
+        sc_keys = defaultdict(list)
+        for i, u in enumerate(units):
+            k = _same_capture_key(u)
+            if k is not None:
+                sc_keys[(k[0], k[1], k[3])].append((rep(i), k[2]))
+        cand_pairs = set()
+        for entries in sc_keys.values():
+            if len(entries) < 2:
+                continue
+            for xi in range(len(entries)):
+                xa, oa = entries[xi]
+                for yi in range(xi + 1, len(entries)):
+                    xb, ob = entries[yi]
+                    if xa == xb:
+                        continue
+                    if oa is not None and ob is not None and oa != ob:
+                        continue
+                    cand_pairs.add((min(xa, xb), max(xa, xb)))
+        for x, y in sorted(cand_pairs):
+            if x == y:
+                continue
+            existing = verdicts.get((x, y))
+            if existing and existing[0] == "same":
+                # already confirmed same by the normal perceptual path: keep its
+                # evidence, just record the same-capture class (no re-decode).
+                sc_pairs.add((x, y))
+                if "same capture" not in existing[1]:
+                    verdicts[(x, y)] = ("same", existing[1] + (
+                        "; same capture (ContentIdentifier match, same "
+                        "DateTimeOriginal+offset, same camera model)"))
+                continue
+            # Gate-"related" verdicts (burst guard/pHash/framing) did not run the
+            # full tile check, so retry rotation 0 as well; a compare-"related"
+            # ("looks alike ...") keeps its verdict without a duplicate decode.
+            gate_related = bool(existing and existing[0] == "related"
+                                and not existing[1].startswith("looks alike"))
+            v, why = _same_capture_confirm(units[x], units[y],
+                                           skip_rot0=existing is not None and not gate_related)
+            if v == "same":
+                verdicts[(x, y)] = ("same", why)
+                sc_pairs.add((x, y))
+            elif existing is not None:
+                # never demote an existing verdict with a weaker retry; a pair
+                # already related stays related, a gate-"different" pair becomes
+                # related (same-ID pairs are never silently dropped)
+                if existing[0] == "related":
+                    if "same capture" not in existing[1]:
+                        verdicts[(x, y)] = ("related", "same capture ID but visually different: "
+                                            + existing[1])
+                elif existing[0] == "different":
+                    verdicts[(x, y)] = ("related", why)
+            else:
+                verdicts[(x, y)] = ("related", why)
+
     # ---- groups (card D13): no transitive grouping. A "same" edge only proposes a component;
     # a group is built around its keeper and a class joins only if it is verified "same" DIRECTLY
     # with the keeper AND with every member admitted before it (clique). A chain A~B~C with
@@ -3972,7 +4281,10 @@ def _main():
             group_of[r] = gn
         if len(ids) < 2:
             continue
-        ranked, use_rate = rank_group([units[i] for i in ids], a["ref"])
+        sc_reps = {r for r in group if any((min(r, o), max(r, o)) in sc_pairs
+                                           for o in group if o != r)}
+        is_sc = bool(sc_reps)
+        ranked, use_rate = rank_group([units[i] for i in ids], a["ref"], same_capture=is_sc)
         keep = ranked[0]
         kr = rep(idx[keep["path"]])
 
@@ -3992,20 +4304,42 @@ def _main():
                 if is_ref:
                     reason = "reference folder - never moved"
                 else:
-                    _, reason = keeper_compare(keep, u, a["ref"], use_rate)
+                    _, reason = keeper_compare(keep, u, a["ref"], use_rate, same_capture=is_sc)
                 ev = [edge(kr, rep(i))]     # the loser's DIRECT verification against the keeper
             if u is not keep and not is_ref:
                 loser_flags[u["path"]] = u
-            members.append({"path": u["path"], "keep": u is keep or is_ref, "reference": is_ref,
-                            "keeper": u is keep, "reason": reason, "why": reason,
-                            "evidence": ev, "w": u["w"], "h": u["h"], "size": u["size"],
-                            "duration": u["duration"], "codec": u["codec"], "dto": u["dto"],
-                            "sidecar_dto": u.get("sidecar_dto", ""),
-                            "sidecar_date": u.get("sidecar_date", False),
-                            "sidecar_geo": u.get("sidecar_geo", False),
-                            "gps": u["gps"], "transcoded": u["transcoded"], "make": u["make"],
-                            "sidecars": u["sidecars"], "live": u["live"], "root": u["root"],
-                            "sidecar_people": u["sidecar_people"]})
+            findings = []
+            mbr_sc = rep(i) in sc_reps
+            if is_sc and mbr_sc and not u is keep:
+                # Extension mismatch finding: JPEG bytes in a .heic file name (the
+                # Google Photos low-res copy this class exists for), with the
+                # Takeout googlePhotosOrigin explanation when the sidecar has it.
+                ex = ext(u["path"])
+                real = real_image_ext(u)
+                if ex in ("heic", "heif") and real in ("jpg", "jpeg"):
+                    origin = _unit_origin(u)
+                    msg = "JPEG bytes stored in a .heic file (Google Photos low-res copy"
+                    if origin:
+                        msg += f"; googlePhotosOrigin: {origin}"
+                    msg += ")"
+                    findings.append({"kind": "extension_mismatch", "message": msg,
+                                     "real_format": "jpeg", "extension": ex,
+                                     "origin": origin})
+            mbr = {"path": u["path"], "keep": u is keep or is_ref, "reference": is_ref,
+                   "keeper": u is keep, "reason": reason, "why": reason,
+                   "evidence": ev, "w": u["w"], "h": u["h"], "size": u["size"],
+                   "duration": u["duration"], "codec": u["codec"], "dto": u["dto"],
+                   "sidecar_dto": u.get("sidecar_dto", ""),
+                   "sidecar_date": u.get("sidecar_date", False),
+                   "sidecar_geo": u.get("sidecar_geo", False),
+                   "gps": u["gps"], "transcoded": u["transcoded"], "make": u["make"],
+                   "sidecars": u["sidecars"], "live": u["live"], "root": u["root"],
+                   "sidecar_people": u["sidecar_people"]}
+            if mbr_sc:
+                mbr["same_capture"] = True
+            if findings:
+                mbr["findings"] = findings
+            members.append(mbr)
         # Flag curation the keeper lacks so it is never lost silently: embedded tags or
         # sidecar contents (Takeout JSON geoData/people, XMP regions). Merging them
         # into the keeper is D07's opt-in job; here they are only reported.
@@ -4022,9 +4356,12 @@ def _main():
                     merge.append(f"capture date from {mbr['path']}")
                 if u.get("sidecar_people") and not keep_people:
                     merge.append(f"people/face tags from {mbr['path']}")
-        out_groups.append({"tier": "exact" if len(group) == 1 else "same", "keeper": keep["path"],
-                           "members": members, "metadata_hints": merge,
-                           "metadata_conflicts": []})
+        grp = {"tier": "exact" if len(group) == 1 else "same", "keeper": keep["path"],
+               "members": members, "metadata_hints": merge,
+               "metadata_conflicts": []}
+        if is_sc:
+            grp["same_capture"] = True
+        out_groups.append(grp)
     out_groups.sort(key=lambda g: os.path.normpath(g["keeper"]))
     for g in out_groups:  # sidecar content the keeper lacks (#589: compare content, not paths)
         km = next(m for m in g["members"] if m["keeper"])
@@ -4169,6 +4506,44 @@ def _main():
                 if p in dropped_paths:
                     manifest.pop(p, None)
 
+    # #675: findings that need the manifest - a same-capture loser's Live motion
+    # video byte-identical to the keeper's (expected for this class).
+    for g in out_groups:
+        if not g.get("same_capture"):
+            continue
+        km = next((m for m in g["members"] if m.get("keeper")), None)
+        if km is None:
+            continue
+        keep_sha = {manifest.get(p, {}).get("sha256") for p in (km.get("live") or [])}
+        keep_sha.discard(None)
+        if not keep_sha:
+            continue
+        for mbr in g["members"]:
+            if mbr.get("keeper"):
+                continue
+            hit = None
+            for p in mbr.get("live") or []:
+                d = manifest.get(p, {}).get("sha256")
+                if d and d in keep_sha:
+                    hit = d
+                    break
+            if hit:
+                if not isinstance(mbr.get("findings"), list):
+                    mbr["findings"] = []
+                mbr["findings"].append({
+                    "kind": "live_motion_identical",
+                    "message": "Live motion video is byte-identical to the keeper's motion video",
+                    "sha256": hit, "matches_keeper_live": True})
+    for g in out_groups:
+        for mbr in g["members"]:
+            if not mbr.get("findings"):
+                continue
+            msgs = [f.get("message", "") for f in mbr["findings"] if isinstance(f, dict)]
+            msgs = [x for x in msgs if x]
+            if msgs:
+                mbr["evidence"] = list(mbr.get("evidence") or []) + [
+                    "finding: " + x for x in msgs]
+
     _check_interrupted()
     plan = {"created": dt.datetime.now().isoformat(timespec="seconds"), "roots": a["roots"],
             "schema": 2, "manifest": manifest,
@@ -4250,10 +4625,18 @@ def _main():
                     if k not in ("people", "GPS", "date", "description")]
     if extra_fields:
         hint_breakdown += ", " + ", ".join(extra_fields)
+    sc_groups = [g for g in out_groups if g.get("same_capture")]
+    sc_losers = [m for g in sc_groups for m in g["members"] if not m["keep"]]
+    sc_bytes = sum(m["size"] for m in sc_losers)
+    heif_bad = sum(1 for u in units if (u.get("feat") or {}).get("heif_undecodable"))
     lines = [f"scanned: {len(files)} files, {len(units)} media units ({n_img} "
              f"images, {n_vid} videos)",
              f"duplicate groups: {len(out_groups)} (exact {sum(g['tier'] == 'exact' for g in out_groups)}, "
              f"same content {sum(g['tier'] == 'same' for g in out_groups)})",
+             f"same-capture low-res copies: {len(sc_groups)} groups ({len(sc_losers)} files, "
+             f"{sc_bytes / 1e9:.2f} GB)",
+             *([f"HEIC not decodable: {heif_bad} (ffprobe exposes no HEIF item streams for "
+                f"tiled/multi-stream files; upgrade ffmpeg/ffprobe)"] if heif_bad else []),
              f"to quarantine after approval: {n_q} files, {freed / 1e6:.1f} MB",
              space_can_free(out_groups),
              *related_summary_lines(rel, a["related_detail"], csv_rows=len(rel_csv_rows),
@@ -4516,6 +4899,10 @@ def write_html(out, groups, rel, workers=1):
                         f"<b>{'KEEP' if m['keep'] else 'quarantine'}</b> {m['w']}x{m['h']}, "
                         f"{m['size'] / 1e6:.2f} MB {e(m['codec'])}<br>{e(m['dto'] or m.get('sidecar_dto') or 'no date')}"
                         f"{' GPS' if m['gps'] else ''}<br>{e(m['path'])}<br><i>{e(m['why'])}</i></div>")
+        for m in g["members"]:
+            for f in m.get("findings") or []:
+                if isinstance(f, dict) and f.get("message"):
+                    rows.append("<p>Finding: " + e(f["message"]) + "</p>")
         if g["metadata_hints"]:
             rows.append("<p>Metadata hint: " + e("; ".join(g["metadata_hints"])) + "</p>")
         if g.get("metadata_conflicts"):

@@ -26,6 +26,7 @@ time offset (verify_video_frames), and the decoded audio must match too (compare
 Thresholds and margins: references/thresholds.md (tests/calibrate.py).
 """
 import array
+import json
 import math
 import operator
 import os
@@ -46,8 +47,601 @@ _C = [[math.cos(math.pi * k * (2 * n + 1) / (2 * N)) for n in range(N)] for k in
 SWS_CONVERT = "accurate_rnd+full_chroma_int+full_chroma_inp+bitexact"
 SWS_SCALE = "area+accurate_rnd+full_chroma_int+bitexact"
 
+# ------------------------------------------------------------------ HEIF/HEIC decode path (#675)
+# Apple HEIC files are ISOBMFF HEIF containers. The primary item may be a tile
+# grid (iPhone camera photos; iOS 26 multi-stream files carry several Tile Grid
+# groups plus auxiliary images), and the display rotation may live in an `irot`
+# property or the Exif Orientation tag. ffmpeg's mov demuxer exposes HEIF items
+# as separate streams (a grid becomes an AVStreamGroup whose members are the
+# tile streams), picks the first/default stream (often a tile or an auxiliary
+# image) and does not apply irot/Exif orientation to still HEIF. Comparisons
+# must decode the primary item, assemble its grid and apply the displayed
+# orientation; otherwise same-capture pairs are silently missed or unrelated
+# auxiliary images are compared (#675).
+HEIF_CACHE_VERSION = 1
+_HEIF_META_CACHE = {}
+_HEIF_STREAM_CACHE = {}
+_HEIF_CACHE_MAX = 512
+_HEIF_BRANDS = (b"heic", b"heix", b"hevc", b"hevx", b"mif1", b"msf1", b"heif")
 
-def _decode_cmds(path, w, h, pix, t=None, length=None, times=False):
+
+def _be(data, off, size):
+    if off < 0 or off + size > len(data):
+        return 0
+    return int.from_bytes(data[off:off + size], "big")
+
+
+def _heif_boxes(data, start, end):
+    """Yield (type, payload_start, payload_end) for ISOBMFF boxes in data[start:end]."""
+    off = start
+    while off + 8 <= end:
+        size = _be(data, off, 4)
+        typ = data[off + 4:off + 8]
+        hdr = 8
+        if size == 1:
+            if off + 16 > end:
+                break
+            size = _be(data, off + 8, 8)
+            hdr = 16
+        elif size == 0:
+            size = end - off
+        if size < hdr or off + size > end:
+            break
+        yield typ.decode("latin1"), off + hdr, off + size
+        off += size
+
+
+def _heif_stat_key(path):
+    st = os.stat(path)
+    return (os.path.realpath(path), st.st_size, st.st_mtime_ns, HEIF_CACHE_VERSION)
+
+
+def _heif_exif_orientation(data):
+    """Exif Orientation (1..8) from an Exif item payload (offset + TIFF), or None."""
+    if not data:
+        return None
+    pos = None
+    if len(data) >= 4:
+        off = _be(data, 0, 4)
+        p = 4 + off
+        if 0 <= p <= len(data):
+            if data[p:p + 6] == b"Exif\x00\x00":
+                p += 6
+            if data[p:p + 4] in (b"II*\x00", b"MM\x00*"):
+                pos = p
+    if pos is None:
+        for sig in (b"II*\x00", b"MM\x00*"):
+            i = data.find(sig)
+            if 0 <= i < 256:
+                pos = i
+                break
+    if pos is None:
+        return None
+    tiff = data[pos:]
+    if len(tiff) < 8 or tiff[:2] not in (b"II", b"MM"):
+        return None
+    endian = "<" if tiff[:2] == b"II" else ">"
+    if struct.unpack(endian + "H", tiff[2:4])[0] != 42:
+        return None
+    ifd = struct.unpack(endian + "I", tiff[4:8])[0]
+    if ifd + 2 > len(tiff):
+        return None
+    n = struct.unpack(endian + "H", tiff[ifd:ifd + 2])[0]
+    p = ifd + 2
+    for _ in range(n):
+        if p + 12 > len(tiff):
+            break
+        tag, typ, cnt = struct.unpack(endian + "HHI", tiff[p:p + 8])
+        if tag == 0x0112:
+            raw = tiff[p + 8:p + 12]
+            if typ == 3 and cnt >= 1 and len(raw) >= 2:
+                val = struct.unpack(endian + "H", raw[:2])[0]
+            elif typ == 4 and cnt >= 1 and len(raw) >= 4:
+                val = struct.unpack(endian + "I", raw[:4])[0]
+            else:
+                val = raw[0] if raw else 0
+            return val if 1 <= val <= 8 else None
+        p += 12
+    return None
+
+
+def _heif_parse(path):
+    """Parsed primary item / tile grid / orientation of a HEIF (HEIC) file, or None.
+
+    Only metadata boxes are read (mdat is skipped), so this stays cheap. Cached
+    by (realpath, size, mtime_ns, parser version) - a changed file never reuses
+    a stale parse. Returns None for non-HEIF files (including the MP4-branded
+    HEIC test fixtures, which keep the old decode path).
+    """
+    try:
+        key = _heif_stat_key(path)
+    except OSError:
+        return None
+    if key in _HEIF_META_CACHE:
+        return _HEIF_META_CACHE[key]
+    info = None
+    try:
+        size_file = os.path.getsize(path)
+        ftyp = meta = idat = None
+        with open(path, "rb") as f:
+            off = 0
+            while off + 8 <= size_file:
+                f.seek(off)
+                head = f.read(16)
+                if len(head) < 8:
+                    break
+                sz = struct.unpack(">I", head[:4])[0]
+                typ = head[4:8]
+                hdr = 8
+                if sz == 1:
+                    if len(head) < 16:
+                        break
+                    sz = struct.unpack(">Q", head[8:16])[0]
+                    hdr = 16
+                elif sz == 0:
+                    sz = size_file - off
+                if sz < hdr or off + sz > size_file:
+                    break
+                if typ == b"ftyp":
+                    f.seek(off + hdr)
+                    ftyp = f.read(min(sz - hdr, 64))
+                elif typ == b"meta":
+                    f.seek(off + hdr)
+                    meta = f.read(sz - hdr)
+                    break  # meta usually precedes mdat; nothing else needed from top level
+                off += sz
+        brands_ok = True
+        if ftyp is not None:
+            brands_ok = any(b in ftyp for b in _HEIF_BRANDS)
+        if meta is not None and brands_ok and len(meta) >= 4:
+            info = _heif_parse_meta(path, meta)
+    except (OSError, ValueError, struct.error, IndexError, MemoryError):
+        info = None
+    if len(_HEIF_META_CACHE) >= _HEIF_CACHE_MAX:
+        _HEIF_META_CACHE.clear()
+    _HEIF_META_CACHE[key] = info
+    return info
+
+
+def _heif_read_item(f, items, iid, idat):
+    it = items.get(iid)
+    if it is None:
+        return b""
+    out = bytearray()
+    for base, off, length in it.get("extents") or []:
+        if it.get("method") == 1 and idat is not None:
+            p = base + off
+            if 0 <= p and p + length <= len(idat):
+                out += idat[p:p + length]
+            continue
+        try:
+            p = base + off
+            if p < 0:
+                continue
+            fsize = os.fstat(f.fileno()).st_size
+            if p >= fsize:
+                continue
+            length = max(0, min(int(length), fsize - p))
+            f.seek(p)
+            out += f.read(length)
+        except (OSError, ValueError):
+            return bytes(out)
+    return bytes(out)
+
+
+def _heif_parse_meta(path, meta):
+    # meta is a FullBox: 4 bytes version/flags, then child boxes.
+    if len(meta) < 4:
+        return None
+    md = meta
+    items = {}
+    props_ordered = []
+    props_by_item = {}
+    refs = {}
+    primary = None
+    idat = None
+    for typ, p0, p1 in _heif_boxes(md, 4, len(md)):
+        body = md[p0:p1]
+        if typ == "pitm" and len(body) >= 5:
+            ver = body[0]
+            primary = _be(body, 4, 2) if ver == 0 else _be(body, 4, 4)
+        elif typ == "iinf" and len(body) >= 6:
+            ver = body[0]
+            q = 4
+            count = _be(body, q, 2 if ver == 0 else 4)
+            q += 2 if ver == 0 else 4
+            del count
+            for t2, s2, e2 in _heif_boxes(body, q, len(body)):
+                if t2 != "infe":
+                    continue
+                inf = body[s2:e2]
+                if len(inf) < 8:
+                    continue
+                iver = inf[0]
+                if iver >= 2:
+                    id_size = 4 if iver >= 3 else 2
+                    iid = _be(inf, 4, id_size)
+                    itype = inf[4 + id_size + 2:4 + id_size + 6].decode("latin1")
+                else:
+                    iid = _be(inf, 4, 2)
+                    itype = inf[8:12].decode("latin1")
+                items[iid] = {"type": itype, "name": "", "extents": [], "method": 0}
+        elif typ == "iloc" and len(body) >= 8:
+            ver = body[0]
+            b0, b1 = body[4], body[5]
+            offset_size = b0 >> 4
+            length_size = b0 & 0x0F
+            base_size = b1 >> 4
+            index_size = (b1 & 0x0F) if ver in (1, 2) else 0
+            q = 6
+            count = _be(body, q, 2 if ver < 2 else 4)
+            q += 2 if ver < 2 else 4
+            for _ in range(count):
+                if q >= len(body):
+                    break
+                id_size = 4 if ver == 2 else 2
+                iid = _be(body, q, id_size)
+                q += id_size
+                method = 0
+                if ver in (1, 2):
+                    method = _be(body, q, 2) & 0x000F
+                    q += 2
+                q += 2  # data_reference_index
+                base = _be(body, q, base_size)
+                q += base_size
+                ext_count = _be(body, q, 2)
+                q += 2
+                exts = []
+                for _e in range(ext_count):
+                    if ver in (1, 2) and index_size:
+                        q += index_size
+                    off = _be(body, q, offset_size)
+                    q += offset_size
+                    length = _be(body, q, length_size)
+                    q += length_size
+                    exts.append((base, off, length))
+                it = items.setdefault(iid, {"type": "", "name": "", "extents": [], "method": 0})
+                it["method"] = method
+                it["extents"] = exts
+        elif typ == "iref" and len(body) >= 4:
+            ver = body[0]
+            idsz = 4 if ver == 1 else 2
+            for t2, s2, e2 in _heif_boxes(body, 4, len(body)):
+                ref = body[s2:e2]
+                if len(ref) < 2 * idsz + 2:
+                    continue
+                frm = _be(ref, 0, idsz)
+                cnt = _be(ref, idsz, 2)
+                q = idsz + 2
+                tos = []
+                for _ in range(cnt):
+                    if q + idsz > len(ref):
+                        break
+                    tos.append(_be(ref, q, idsz))
+                    q += idsz
+                refs.setdefault(t2, {}).setdefault(frm, []).extend(tos)
+        elif typ == "iprp":
+            ipco = ipma = None
+            for t2, s2, e2 in _heif_boxes(body, 0, len(body)):
+                if t2 == "ipco":
+                    ipco = body[s2:e2]
+                elif t2 == "ipma":
+                    ipma = body[s2:e2]
+            if ipco is not None:
+                for t3, s3, e3 in _heif_boxes(ipco, 0, len(ipco)):
+                    prop = {"type": t3}
+                    if t3 == "ispe" and e3 - s3 >= 12:
+                        prop["w"] = _be(ipco, s3 + 4, 4)
+                        prop["h"] = _be(ipco, s3 + 8, 4)
+                    elif t3 == "irot" and e3 - s3 >= 1:
+                        # ImageRotation is a plain Box (not a FullBox): one byte,
+                        # reserved(6) | angle(2) (ISO/IEC 23008-12 6.5.10).
+                        angle = ipco[s3] & 0x03
+                        if (e3 - s3 >= 5 and angle == 0 and ipco[s3 + 1:s3 + 4] == b"\x00\x00\x00"
+                                and (ipco[s3 + 4] & 0x03)):
+                            angle = ipco[s3 + 4] & 0x03  # tolerate old FullBox-shaped fixtures
+                        prop["angle"] = angle
+                    elif t3 == "hvcC":
+                        prop["data"] = ipco[s3:e3]
+                    props_ordered.append(prop)
+            if ipma is not None and len(ipma) >= 8:
+                ver = ipma[0]
+                # flags bit 0 selects 15-bit property_index (2 bytes) vs 7-bit (1 byte);
+                # version selects the item_ID width (16-bit for v0, 32-bit for v1+).
+                wide_idx = bool(int.from_bytes(ipma[1:4], "big") & 1)
+                count = _be(ipma, 4, 4)
+                q = 8
+                for _ in range(count):
+                    id_size = 4 if ver >= 1 else 2
+                    if q + id_size + 1 > len(ipma):
+                        break
+                    iid = _be(ipma, q, id_size)
+                    q += id_size
+                    ac = ipma[q]
+                    q += 1
+                    assoc = []
+                    for _a in range(ac):
+                        if wide_idx:
+                            if q + 2 > len(ipma):
+                                break
+                            idx = _be(ipma, q, 2) & 0x7FFF
+                            q += 2
+                        else:
+                            if q >= len(ipma):
+                                break
+                            idx = ipma[q] & 0x7F
+                            q += 1
+                        assoc.append(idx)
+                    props_by_item[iid] = assoc
+        elif typ == "idat":
+            idat = body
+    if primary is None:
+        return None
+    props = {}
+    for iid, idxs in props_by_item.items():
+        d = {}
+        for idx in idxs:
+            if 1 <= idx <= len(props_ordered):
+                p = props_ordered[idx - 1]
+                if p.get("type") == "ispe":
+                    d["ispe"] = {"w": p.get("w", 0), "h": p.get("h", 0)}
+                elif p.get("type") == "irot":
+                    d["irot"] = p.get("angle", 0)
+                elif p.get("type") == "hvcC":
+                    d["hvcC"] = p.get("data")
+        props[iid] = d
+    # For items without an explicit ipma (some encoders), fall back to single ispe.
+    pitem = items.get(primary, {})
+    ptype = pitem.get("type", "")
+    grid = None
+    if ptype == "grid":
+        with open(path, "rb") as f:
+            gdata = _heif_read_item(f, items, primary, idat)
+        if len(gdata) >= 4:
+            flags = gdata[1]
+            rows = gdata[2] + 1
+            cols = gdata[3] + 1
+            ow = oh = None
+            if flags & 1:
+                # FieldLength = 32 bits when flags bit 0 is set.
+                if len(gdata) >= 12:
+                    w32 = _be(gdata, 4, 4)
+                    h32 = _be(gdata, 8, 4)
+                    if 0 < w32 <= 100000 and 0 < h32 <= 100000:
+                        ow, oh = w32, h32
+                if (ow is None or oh is None) and len(gdata) >= 8:
+                    w16 = _be(gdata, 4, 2)
+                    h16 = _be(gdata, 6, 2)
+                    if 0 < w16 <= 65535 and 0 < h16 <= 65535:
+                        ow, oh = w16, h16
+            else:
+                # Default: 16-bit output_width/output_height (ISO/IEC 23008-12 6.6.2.3.2).
+                if len(gdata) >= 8:
+                    w16 = _be(gdata, 4, 2)
+                    h16 = _be(gdata, 6, 2)
+                    if 0 < w16 <= 65535 and 0 < h16 <= 65535:
+                        ow, oh = w16, h16
+                if (ow is None or oh is None) and len(gdata) >= 12:
+                    w32 = _be(gdata, 4, 4)
+                    h32 = _be(gdata, 8, 4)
+                    if 0 < w32 <= 100000 and 0 < h32 <= 100000:
+                        ow, oh = w32, h32
+            tile_refs = list((refs.get("dimg") or {}).get(primary, []))
+            tiles = [t for t in tile_refs if t in items]
+            if len(tile_refs) != rows * cols or len(tiles) != rows * cols:
+                # Malformed grid (missing/dangling dimg references): fail closed
+                # rather than laying out shifted tiles (decode then returns None).
+                tiles = []
+            grid = {"rows": rows, "cols": cols, "out_w": ow, "out_h": oh,
+                    "tiles": tiles}
+            if not tiles:
+                grid["invalid"] = True
+    # Orientation: Exif Orientation (via cdsc reference from primary, or the
+    # first Exif item), else irot (angle is anti-clockwise in 90-degree units).
+    exif_ori = None
+    exif_id = None
+    for t in (refs.get("cdsc") or {}).get(primary, []):
+        if items.get(t, {}).get("type", "").lower() == "exif":
+            exif_id = t
+            break
+    if exif_id is None:
+        for iid, it in items.items():
+            if it.get("type", "").lower() == "exif":
+                exif_id = iid
+                break
+    if exif_id is not None:
+        try:
+            with open(path, "rb") as f:
+                exif_ori = _heif_exif_orientation(_heif_read_item(f, items, exif_id, idat))
+        except OSError:
+            exif_ori = None
+    irot = (props.get(primary) or {}).get("irot")
+    # ISOBMFF decoders prioritize the transformative irot property over the Exif
+    # Orientation tag when both exist; irot angle is anti-clockwise 90-degree units.
+    if irot is not None:
+        ori = {0: 1, 1: 8, 2: 3, 3: 6}.get(irot, 1)
+    elif exif_ori is not None:
+        ori = exif_ori or 1
+    else:
+        # Neither irot nor a parsable Exif Orientation: unknown, let callers
+        # (describe) fall back to ExifTool tags instead of pretending orientation 1.
+        ori = None
+    # Only consider a HEIF stream-selection path when the primary item is an
+    # image item we know how to decode (hvc1/hev1/grid); otherwise return None
+    # so the old decode path handles unusual containers.
+    if ptype not in ("hvc1", "hev1", "grid", "hvt1", "av01"):
+        return None
+    info = {"primary": primary, "primary_type": ptype, "items": items,
+            "props": props, "grid": grid, "orientation": ori, "irot": irot,
+            "multi": len([1 for it in items.values()
+                           if it.get("type") in ("hvc1", "hev1", "grid", "av01", "hvt1")]) > 1}
+    return info
+
+
+def _heif_info(path):
+    if os.path.splitext(path)[1].lower() not in (".heic", ".heif"):
+        return None
+    info = _heif_parse(path)
+    if not info:
+        return None
+    return info
+
+
+def image_orientation(path):
+    """Displayed EXIF-style orientation (1..8) for HEIF stills ffmpeg does not rotate, else None."""
+    info = _heif_info(path)
+    return info["orientation"] if info else None
+
+
+def _heif_stream_map(path):
+    """Item id -> {index, width, height} from ffprobe streams (exposed stream `id` is 0x<item_id>)."""
+    try:
+        key = _heif_stat_key(path)
+    except OSError:
+        return {}
+    if key in _HEIF_STREAM_CACHE:
+        return _HEIF_STREAM_CACHE[key]
+    out = {}
+    ok = False
+    try:
+        cmd = [FFPROBE, "-v", "error", "-show_streams", "-show_stream_groups",
+               "-of", "json", path]
+        r = subprocess.run(cmd, capture_output=True, timeout=120)
+        if r.returncode != 0:
+            # ffprobe < 7 has no -show_stream_groups: retry without it so tiled
+            # HEICs still get stream item IDs from -show_streams.
+            r = subprocess.run([FFPROBE, "-v", "error", "-show_streams",
+                                "-of", "json", path], capture_output=True, timeout=120)
+        if r.returncode == 0:
+            data = json.loads(r.stdout.decode("utf-8", "replace") or "{}")
+            ok = True
+        else:
+            data = {}
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        data = {}
+    if not ok:
+        return {}  # transient ffprobe failure: never cache, retry next decode
+    for st in data.get("streams") or []:
+        raw = st.get("id")
+        iid = None
+        if isinstance(raw, str):
+            try:
+                iid = int(raw, 0)
+            except ValueError:
+                iid = None
+        elif isinstance(raw, int):
+            iid = raw
+        if iid is None:
+            continue
+        out[iid] = {"index": st.get("index"), "width": st.get("width"),
+                    "height": st.get("height")}
+    if out:
+        if len(_HEIF_STREAM_CACHE) >= _HEIF_CACHE_MAX:
+            _HEIF_STREAM_CACHE.clear()
+        _HEIF_STREAM_CACHE[key] = out
+    return out
+
+
+def _heif_orientation_ops(ori):
+    return {2: "hflip", 3: "hflip,vflip", 4: "vflip",
+            5: "transpose=0", 6: "transpose=1", 7: "transpose=3", 8: "transpose=2"}.get(ori, "")
+
+
+def _rot_ops(rot):
+    try:
+        r = int(rot) % 360
+    except (TypeError, ValueError):
+        return ""
+    return {0: "", 90: "transpose=1", 180: "hflip,vflip", 270: "transpose=2"}.get(r, "")
+
+
+def _heif_grid_filter(info, smap):
+    """ffmpeg filter_complex assembling the primary tile grid from its tile streams.
+
+    Returns (filter_graph, (out_w, out_h)) or (None, None)."""
+    grid = info.get("grid") or {}
+    tiles = grid.get("tiles") or []
+    rows, cols = grid.get("rows") or 0, grid.get("cols") or 0
+    if not tiles or rows <= 0 or cols <= 0 or len(tiles) != rows * cols:
+        return None, None
+    props = info.get("props") or {}
+    dims = []
+    for tid in tiles:
+        st = smap.get(tid)
+        if st is None or st.get("index") is None:
+            return None, None
+        ispe = (props.get(tid) or {}).get("ispe") or {}
+        w = ispe.get("w") or st.get("width") or 0
+        h = ispe.get("h") or st.get("height") or 0
+        if not w or not h:
+            return None, None
+        dims.append((int(w), int(h)))
+    # grids are uniform in ISO/IEC 23008-12; use the first tile's size for placement
+    tw, th = dims[0]
+    labels = []
+    layout = []
+    for i, tid in enumerate(tiles):
+        col, row = i % cols, i // cols
+        labels.append(f"[0:{smap[tid]['index']}]")
+        layout.append(f"{col * tw}_{row * th}")
+    maxw, maxh = cols * tw, rows * th
+    ow = grid.get("out_w") or maxw
+    oh = grid.get("out_h") or maxh
+    if not ow or not oh or ow <= 0 or oh <= 0:
+        ow, oh = maxw, maxh
+    if len(tiles) == 1:
+        tid = tiles[0]
+        maxw, maxh = tw, th
+        ow = grid.get("out_w") or maxw
+        oh = grid.get("out_h") or maxh
+        if not ow or not oh or ow <= 0 or oh <= 0:
+            ow, oh = maxw, maxh
+        graph = f"[0:{smap[tid]['index']}]"
+        graph += (f"crop={ow}:{oh}:0:0" if ow < maxw or oh < maxh else "null")
+        return graph, (ow, oh)
+    graph = ("".join(labels)
+             + f"xstack=inputs={len(tiles)}:layout=" + "|".join(layout))
+    if ow < maxw or oh < maxh:
+        graph += f",crop={ow}:{oh}:0:0"
+    return graph, (ow, oh)
+
+
+def _heif_still_args(path, w, h, ori_ops=""):
+    """Input selection args and output ops for a HEIF still, or (None, None, None).
+
+    Returns (input_args, filter_complex_or_None, out_label_or_None)."""
+    info = _heif_info(path)
+    if not info:
+        return None, None, None
+    if info.get("grid"):
+        smap = _heif_stream_map(path)
+        graph, _dims = _heif_grid_filter(info, smap)
+        if graph:
+            if ori_ops:
+                graph += "," + ori_ops
+            return [], graph, "heifout"
+        return None, None, None
+    if not info.get("multi"):
+        return [], None, None
+    smap = _heif_stream_map(path)
+    st = smap.get(info.get("primary"))
+    if st and st.get("index") is not None:
+        return ["-map", f"0:{st['index']}"], None, None
+    return None, None, None
+
+
+def heif_undecodable(path):
+    """True when a tiled/multi-stream HEIF has no usable primary item mapping
+    (e.g. ffprobe without HEIF item stream ids): decode fails closed instead of
+    picking an auxiliary stream; scan surfaces the count in summary.txt."""
+    info = _heif_info(path)
+    if not info or not (info.get("grid") or info.get("multi")):
+        return False
+    in_args, graph, _label = _heif_still_args(path, 0, 0, "")
+    return not graph and not in_args
+
+
+def _decode_cmds(path, w, h, pix, t=None, length=None, times=False, rot=0):
     # times=True (videos only): `showinfo` logs each decoded frame's timestamp relative to
     # the seek point. Not for still images: -vf cannot be combined with the filtergraph
     # ffmpeg builds for tiled HEIC.
@@ -58,23 +652,45 @@ def _decode_cmds(path, w, h, pix, t=None, length=None, times=False):
     if length is not None:
         one += ["-t", f"{length:.3f}"]
     one += ["-i", path]
+    ops = ""
+    if t is None and length is None and not times:
+        info = _heif_info(path)
+        if info:
+            ops = _heif_orientation_ops(info.get("orientation"))
+            in_args, graph, label = _heif_still_args(path, w, h, "")
+            if info.get("grid") or info.get("multi"):
+                # Never fall back to ffmpeg's default stream for a grid/multi-stream
+                # HEIC: that is a tile or an auxiliary image, not the primary picture.
+                if not graph and not in_args:
+                    return None, None
+            if graph:
+                one += ["-filter_complex", graph + "[heifout]", "-map", "[heifout]"]
+            elif in_args:
+                one += in_args
     one += ["-fps_mode", "passthrough"] if length is not None else ["-frames:v", "1"]
     if times:
         one += ["-vf", "showinfo"]
     one += ["-an", "-sws_flags", SWS_CONVERT, "-pix_fmt", "rgb48le", "-c:v", "rawvideo", "-f", "nut", "-"]
     two = [FFMPEG, "-nostdin", "-v", "error", "-threads", "1", "-f", "nut", "-i", "-",
-           "-fps_mode", "passthrough", "-sws_flags", SWS_SCALE, "-s", f"{w}x{h}",
-           "-pix_fmt", pix, "-f", "rawvideo", "-"]
+           "-fps_mode", "passthrough"]
+    ops = ",".join(x for x in (ops, _rot_ops(rot)) if x)
+    if ops:
+        two += ["-vf", f"{ops},scale={w}:{h}:flags={SWS_SCALE}"]
+    else:
+        two += ["-sws_flags", SWS_SCALE, "-s", f"{w}x{h}"]
+    two += ["-pix_fmt", pix, "-f", "rawvideo", "-"]
     return one, two
 
 
 _PTS = re.compile(r"\bn:\s*\d+\s+pts:\s*-?\d+\s+pts_time:(-?[0-9.]+(?:e[-+]?\d+)?)")
 
 
-def _run_pipeline(path, w, h, pix, t=None, length=None, timeout=600, times=False):
+def _run_pipeline(path, w, h, pix, t=None, length=None, timeout=600, times=False, rot=0):
     """Raw frames (bytes); with times=True (bytes, [absolute time of each frame])."""
     fail = (b"", []) if times else b""
-    one, two = _decode_cmds(path, w, h, pix, t, length, times)
+    one, two = _decode_cmds(path, w, h, pix, t, length, times, rot=rot)
+    if not one or not two:
+        return fail
     # stage-1 log goes to a file, not a pipe: nobody drains it while p2 runs
     log = tempfile.TemporaryFile() if times else subprocess.DEVNULL
     try:
@@ -111,9 +727,12 @@ def _run_pipeline(path, w, h, pix, t=None, length=None, timeout=600, times=False
             log.close()
 
 
-def decode(path, w, h, pix="gray", t=None, video=False):
-    """Raw pixels of one frame scaled to w x h (bytes) or None."""
-    out = _run_pipeline(path, w, h, pix, t)
+def decode(path, w, h, pix="gray", t=None, video=False, rot=0):
+    """Raw pixels of one frame scaled to w x h (bytes) or None.
+
+    rot optionally rotates the displayed frame clockwise by 0/90/180/270 degrees
+    (used by same-capture confirmation when one copy lost its orientation tag)."""
+    out = _run_pipeline(path, w, h, pix, t, rot=rot)
     bpp = 3 if pix == "rgb24" else 1
     return out if len(out) == w * h * bpp else None
 
@@ -343,7 +962,24 @@ def native_size(path, t=None):
     cmd = [FFMPEG, "-nostdin", "-hide_banner", "-nostats", "-loglevel", "error", "-threads", "1"]
     if t is not None:
         cmd += ["-ss", f"{max(0.0, t):.3f}"]
-    cmd += ["-i", path, "-frames:v", "1", "-an", "-sws_flags", SWS_CONVERT,
+    cmd += ["-i", path]
+    if t is None:
+        info = _heif_info(path)
+        if info:
+            ops = _heif_orientation_ops(info.get("orientation"))
+            in_args, graph, _label = _heif_still_args(path, 0, 0, "")
+            if (info.get("grid") or info.get("multi")) and not graph and not in_args:
+                return None
+            if graph:
+                if ops:
+                    graph += "," + ops
+                cmd += ["-filter_complex", graph + "[heifout]", "-map", "[heifout]"]
+            else:
+                if in_args:
+                    cmd += in_args
+                if ops:
+                    cmd += ["-vf", ops]
+    cmd += ["-frames:v", "1", "-an", "-sws_flags", SWS_CONVERT,
             "-pix_fmt", "rgb24", "-c:v", "png", "-f", "image2pipe", "-"]
     try:
         p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
@@ -583,17 +1219,25 @@ def _verdict(mx, mean, tiles, bias, size, limits=None):
             "bad_tiles": sum(1 for t in tiles if t > tmax)}
 
 
-def compare_frames(path_a, path_b, dims_a, dims_b, t_a=None, t_b=None):
+def compare_frames(path_a, path_b, dims_a, dims_b, t_a=None, t_b=None, rot_a=0, rot_b=0):
     """Tile comparison of two images (or two video frames). Returns dict or None.
     Still images (t_a/t_b None) that pass the tiles also go through the native-resolution
     local-detail veto (local_detail_aligned): `local` = its value, `local_size` = the size
     it ran at; above LOCAL_MAX the pair is not "same" (`local_veto` True). Card D20:
     pairs whose tile mean only just misses (<= SAME_MEAN_DARK) still count when both
     copies are very dark (`dark` True), and the veto tries small integer shifts of one
-    copy first (`local_aligned` True when the search ran)."""
-    w, h = common_size(dims_a, dims_b)
-    a = decode(path_a, w, h, "rgb24", t_a)
-    b = decode(path_b, w, h, "rgb24", t_b)
+    copy first (`local_aligned` True when the search ran). rot_a/rot_b optionally
+    rotate a decoded still clockwise by 90/180/270 degrees first (same-capture
+    confirmation allows a copy whose orientation tag was lost)."""
+    def _rdims(d, r):
+        try:
+            odd = (int(r) % 180) == 90
+        except (TypeError, ValueError):
+            odd = False
+        return (d[1], d[0]) if odd else d
+    w, h = common_size(_rdims(dims_a, rot_a), _rdims(dims_b, rot_b))
+    a = decode(path_a, w, h, "rgb24", t_a, rot=rot_a)
+    b = decode(path_b, w, h, "rgb24", t_b, rot=rot_b)
     if not a or not b:
         return None
     mx, mean, tiles, bias = tile_diff(a, b, w, h)
@@ -606,7 +1250,7 @@ def compare_frames(path_a, path_b, dims_a, dims_b, t_a=None, t_b=None):
     v["dark"] = dark
     v["local"], v["local_size"], v["local_veto"], v["local_aligned"] = None, None, False, False
     if v["same"] and t_a is None and t_b is None:
-        loc = local_detail_aligned(path_a, path_b, dims_a, dims_b)
+        loc = local_detail_aligned(path_a, path_b, dims_a, dims_b, rot_a=rot_a, rot_b=rot_b)
         if loc is None:      # could not decode at native size: not proven the same
             v["same"] = False
             v["local_veto"] = True
@@ -702,12 +1346,18 @@ def local_excess(a, b, w, h, block=LOCAL_BLOCK, border=LOCAL_BORDER):
     return best / (block * block)
 
 
-def local_detail(path_a, path_b, dims_a, dims_b):
+def local_detail(path_a, path_b, dims_a, dims_b, rot_a=0, rot_b=0):
     """(local excess, "WxH") of two still images at the smaller one's native size, or None
     when either cannot be decoded."""
-    w, h = local_size(dims_a, dims_b)
-    a = decode(path_a, w, h, "gray")
-    b = decode(path_b, w, h, "gray")
+    def _rd(d, r):
+        try:
+            odd = (int(r) % 180) == 90
+        except (TypeError, ValueError):
+            odd = False
+        return (d[1], d[0]) if odd else d
+    w, h = local_size(_rd(dims_a, rot_a), _rd(dims_b, rot_b))
+    a = decode(path_a, w, h, "gray", rot=rot_a)
+    b = decode(path_b, w, h, "gray", rot=rot_b)
     if not a or not b:
         return None
     return local_excess(a, b, w, h), f"{w}x{h}"
@@ -741,13 +1391,19 @@ def _shifted(buf, w, h, dx, dy):
     return bytes(out)
 
 
-def local_detail_aligned(path_a, path_b, dims_a, dims_b):
+def local_detail_aligned(path_a, path_b, dims_a, dims_b, rot_a=0, rot_b=0):
     """(best local excess, "WxH", search ran) of two still images, or None when either
     cannot be decoded. The plain excess first; when it fails, the best of the 8
     neighbouring integer positions of the second copy (early exit under the limit)."""
-    w, h = local_size(dims_a, dims_b)
-    a = decode(path_a, w, h, "gray")
-    b = decode(path_b, w, h, "gray")
+    def _rd(d, r):
+        try:
+            odd = (int(r) % 180) == 90
+        except (TypeError, ValueError):
+            odd = False
+        return (d[1], d[0]) if odd else d
+    w, h = local_size(_rd(dims_a, rot_a), _rd(dims_b, rot_b))
+    a = decode(path_a, w, h, "gray", rot=rot_a)
+    b = decode(path_b, w, h, "gray", rot=rot_b)
     if not a or not b:
         return None
     base = local_excess(a, b, w, h)

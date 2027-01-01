@@ -1,4 +1,4 @@
-# HANDOFF - START HERE (state as of 2027-01-01, main 825b8495)
+# HANDOFF - START HERE (state as of 2027-01-01, main 67070ce2)
 
 Any agent/model: read this file, then `AGENTS.md` (contract), `plan/DECISIONS.md` (every user
 decision, do not re-ask), `plan/ROADMAP.md` (path to release and post-backlog), `plan/PITFALLS.md` (mistakes already
@@ -13,6 +13,23 @@ Goal: portable Agent Skills (open `SKILL.md` format) that consolidate several pe
 libraries (Apple Photos exports with `.xmp`, iCloud, Google Takeout, old backups) into one
 deduplicated, correctly dated, screened and standardised library. Repo is PUBLIC:
 github.com/romualdoag/romualdoag-public-skills.
+
+**Release 2.0.18 (2027-01-01):** all seven skills are at 2.0.18. **#675**
+(media-dedup): new **same-capture** class groups stills with equal Apple
+`ContentIdentifier` + `DateTimeOriginal(+offset)` + camera model only after the
+existing perceptual check confirms the same picture (resize/rotation/format
+allowed; rotation fallback); confirmed pairs are `same` with `same_capture`
+marked, failed visual pairs stay `related`, orphans never flagged. Keeper keeps
+the larger resolution / original format (real HEIC over JPEG-in-`.heic`), loser
+Live unit moves with its motion video, loser findings report the extension
+mismatch with `googlePhotosOrigin` and byte-identical Live motion; metadata
+hints always, `--merge-metadata` opt-in; summary line
+`same-capture low-res copies: N groups (M files, X GB)`. HEIF decode parses
+primary item/Tile Grid (multi-stream iPhone 17), assembles tiles via xstack and
+applies `irot`/Exif orientation; no-CID libraries keep the old plan/report
+shape; ffprobe without HEIF item streams fails closed (`HEIC not decodable: N`).
+Gates: dedup + consolidate suites, check_repo, sync_shared --check,
+evals/check.sh, privacy grep, `claude plugin validate`.
 
 **Release 2.0.17 (2027-01-01):** all seven skills are at 2.0.17. **#674**
 (media-convert): full-decode scan gate and post-encode apply gate reuse the

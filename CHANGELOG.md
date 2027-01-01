@@ -1,5 +1,18 @@
 # Changelog
 
+## [2.0.18] - 2027-01-01
+
+### media-dedup — same-capture ContentIdentifier class + multi-stream HEIC decode (#675)
+
+- New evidence class **same capture**: stills sharing the Apple `ContentIdentifier` (MakerNotes/Keys), the same `DateTimeOriginal` + `OffsetTimeOriginal` and the same camera model are candidates; they are only duplicates when the existing perceptual check confirms the same picture (allowing resize/rotation/format, including a 90/180/270-degree rotation fallback for copies whose orientation was lost). Confirmed pairs join a `same` group marked `same_capture`; a same-ID pair that fails the visual check (edit/crop/burst) stays `related`, never moved. An orphan JPEG-in-`.heic` with no same-ID partner is never flagged.
+- Keeper rule for this class: highest resolution / original format wins (a real HEIC/HEIF beats a JPEG low-res copy; JPEG bytes in a `.heic` file rank last only in same-capture groups, so normal keeper ranking is unchanged).
+- Live units move together: a same-capture loser keeps its motion video; findings on the loser report the extension mismatch (JPEG bytes in `.heic`, Google Photos low-res copy) with the Takeout `googlePhotosOrigin` explanation and when the loser's motion video is byte-identical to the keeper's.
+- Metadata hints/report are always shown (people/GPS/description from the loser's Takeout JSON); `--merge-metadata` stays opt-in and writes the merged people/GPS/description into `<keeper>.xmp` with byte-identical undo, following #590.
+- Decode: `simlib.py` parses the HEIF container (primary item, tile grid, `irot`, Exif orientation), selects the primary item stream or assembles the primary Tile Grid from its tile streams with ffmpeg `xstack`, and applies the displayed orientation in comparison, hashing and thumbnail paths. This fixes multi-stream iPhone 17/iOS 26 HEICs (several Tile Grid groups plus auxiliary images) where naive ffmpeg picked a tile/auxiliary stream and ignored `Rotate 90 CW`.
+- Summary: `same-capture low-res copies: N groups (M files, X GB)`; if ffprobe has no HEIF item streams for tiled/multi-stream files, decode fails closed and `summary.txt` adds `HEIC not decodable: N` (no auxiliary-stream comparison). The candidate key uses the strict Apple `ContentIdentifier` (never the `MediaGroupUUID` fallback), the capture offset only from `OffsetTimeOriginal`/DateTimeOriginal, and a copy missing offset or subsec still reaches the visual check. Libraries without `ContentIdentifier` collisions keep the old plan/report shape (byte-identical `plan.json`/`report.csv`, no `same_capture`/`findings` keys).
+- Tests: `plugins/media-dedup/tests/test_same_capture_675.py` (synthetic multi-group HEIC original + JPEG-in-`.heic` copy + identical Live motion videos, same-ID visually different -> related, orphan never flagged, primary Tile Grid + orientation decoder, rotation fallback, opt-in merge/undo, no-CID plan shape; fail-before on origin/main). Existing #589/#590/#591/#592/#593/#595 suites preserved.
+- Version bump: all seven plugins at 2.0.18.
+
 ## [2.0.17] - 2027-01-01
 
 ### media-convert — benign full-decode noise is not repair-first (#674)

@@ -389,6 +389,41 @@ Max tile untouched: raising it is an FP-lane call (see D20 #96).
 is not seen by the pixel check. With 9 points on a 20-s clip the gap is 2 s; on long videos
 it is at most 5 s. The audio check may still catch it.
 
+## Same-capture class (DEDUP-SAME-CAPTURE #675)
+
+Two still units with the same Apple `ContentIdentifier` (MakerNotes/Keys), the same
+`DateTimeOriginal` (+ `OffsetTimeOriginal`) and the same camera model are candidate
+duplicates (a full-resolution HEIC original and a Google Photos low-res JPEG-in-`.heic`
+copy of the same capture). Metadata alone never groups them: the existing perceptual
+check (`compare_frames`, 8x8 tiles + native-resolution local-detail veto) must confirm
+the same picture, allowing resize, format change and a 90/180/270-degree rotation
+fallback for a copy whose orientation tag was lost. A same-ID pair that fails the
+visual check (edit, crop, burst frame or a stray collision) is listed as `related`,
+never moved. Orphans (a JPEG-in-`.heic` with no same-ID partner) are never candidates.
+The DateTimeOriginal UTC offset must match when both sides have one, but a copy that
+lost OffsetTimeOriginal (or SubSecTimeOriginal on only one side) still becomes a
+candidate and the visual check decides; two different non-empty subseconds are a
+burst/retake veto (both present and different). The candidate key uses the strict
+Apple `ContentIdentifier` (not the `MediaGroupUUID` Live fallback) and the capture
+offset comes only from `DateTimeOriginal`'s offset / `OffsetTimeOriginal` (writer
+clock tags `OffsetTime`/`OffsetTimeDigitized` are not used). If ffprobe exposes no
+HEIF item streams for a tiled/multi-stream file, decode fails closed and
+`summary.txt` reports `HEIC not decodable: N` instead of silently comparing a tile.
+
+Decoding the HEIC side matters for this class: iPhone 17 / iOS 26 HEIC files are
+multi-stream HEIF containers (primary Tile Grid 5712x4284, gray 2856x2142 grid, Main 10
+4096x3072 grid, Gain Map) and carry `Rotate 90 CW` / `irot` orientation. A naive
+`ffmpeg -i file.heic` selects a tile/auxiliary stream and ignores the rotation, giving
+SSIM 0.02-0.4 for identical photos where the Apple decoder gives >= 0.989. `simlib.py`
+now parses the HEIF meta boxes (`pitm`, `iinf`, `iloc`, `iprp` (`ispe`, `irot`,
+`hvcC`), `iref` (`dimg`, `cdsc`), `idat`), selects the primary item stream, assembles a
+primary Tile Grid from its tile streams with an ffmpeg `xstack` graph, and applies the
+Exif/`irot` orientation before the two-stage area-average decode; the same selection
+and rotation feed hashing, verification, `native_size` and report thumbnails. Tile grid
+geometry is validated on synthetic HEIF fixtures built with ffmpeg/libx265 and exiftool
+in the plugin's #675 test module (the macOS-only `sips` tiled-HEIC tests stay
+unchanged).
+
 ## Audio
 
 The audio is decoded to mono 8 kHz PCM, then (features computed with O(1) sliding-window
