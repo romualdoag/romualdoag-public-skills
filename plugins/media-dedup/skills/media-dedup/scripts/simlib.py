@@ -195,7 +195,7 @@ def _heif_parse(path):
             brands_ok = any(b in ftyp for b in _HEIF_BRANDS)
         if meta is not None and brands_ok and len(meta) >= 4:
             info = _heif_parse_meta(path, meta)
-    except (OSError, ValueError, struct.error, IndexError):
+    except (OSError, ValueError, struct.error, IndexError, MemoryError):
         info = None
     if len(_HEIF_META_CACHE) >= _HEIF_CACHE_MAX:
         _HEIF_META_CACHE.clear()
@@ -215,9 +215,16 @@ def _heif_read_item(f, items, iid, idat):
                 out += idat[p:p + length]
             continue
         try:
-            f.seek(base + off)
+            p = base + off
+            if p < 0:
+                continue
+            fsize = os.fstat(f.fileno()).st_size
+            if p >= fsize:
+                continue
+            length = max(0, min(int(length), fsize - p))
+            f.seek(p)
             out += f.read(length)
-        except OSError:
+        except (OSError, ValueError):
             return bytes(out)
     return bytes(out)
 
@@ -277,7 +284,7 @@ def _heif_parse_meta(path, meta):
                 q += id_size
                 method = 0
                 if ver in (1, 2):
-                    method = _be(body, q, 2) & 0x0FFF
+                    method = _be(body, q, 2) & 0x000F
                     q += 2
                 q += 2  # data_reference_index
                 base = _be(body, q, base_size)
@@ -621,6 +628,17 @@ def _heif_still_args(path, w, h, ori_ops=""):
     if st and st.get("index") is not None:
         return ["-map", f"0:{st['index']}"], None, None
     return None, None, None
+
+
+def heif_undecodable(path):
+    """True when a tiled/multi-stream HEIF has no usable primary item mapping
+    (e.g. ffprobe without HEIF item stream ids): decode fails closed instead of
+    picking an auxiliary stream; scan surfaces the count in summary.txt."""
+    info = _heif_info(path)
+    if not info or not (info.get("grid") or info.get("multi")):
+        return False
+    in_args, graph, _label = _heif_still_args(path, 0, 0, "")
+    return not graph and not in_args
 
 
 def _decode_cmds(path, w, h, pix, t=None, length=None, times=False, rot=0):

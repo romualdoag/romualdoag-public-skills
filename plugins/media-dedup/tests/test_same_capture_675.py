@@ -269,7 +269,7 @@ class SameCapture675(unittest.TestCase):
         self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
         self.lib = os.path.join(self.tmp, "lib")
         self.out = os.path.join(self.tmp, "out")
-        for sub in ("grp", "rel", "orphan", "rot", "plain", "burst", "sub", "off"):
+        for sub in ("grp", "rel", "orphan", "rot", "plain", "burst", "sub", "off", "offdiff"):
             os.makedirs(os.path.join(self.lib, sub))
 
     def build_group_case(self, root=None):
@@ -390,6 +390,21 @@ class SameCapture675(unittest.TestCase):
         ff("-i", src, "-frames:v", "1", "-q:v", "5", b)
         apple_meta(a, "CID-OFF-1", ori=None)  # OffsetTimeOriginal -03:00
         apple_meta(b, "CID-OFF-1", ori=None, off=None)  # copy lost offset
+        # writer clock tag on the copy (must NOT be used as capture offset)
+        subprocess.run(["exiftool", "-overwrite_original", "-q", "-OffsetTime=+05:00", b],
+                       capture_output=True)
+        return a, b
+
+    def build_offset_conflict_case(self, root=None):
+        root = root or self.lib
+        src = os.path.join(self.tmp, "doff_src.png")
+        plasma(src, 17)
+        a = os.path.join(root, "offdiff", "DOFF_A.jpg")
+        b = os.path.join(root, "offdiff", "DOFF_B.jpg")
+        ff("-i", src, "-frames:v", "1", "-q:v", "2", a)
+        ff("-i", src, "-frames:v", "1", "-q:v", "5", b)
+        apple_meta(a, "CID-DOFF-1", ori=None)  # -03:00
+        apple_meta(b, "CID-DOFF-1", ori=None, off="+02:00")  # different offset
         return a, b
 
     # ---- 1+2+3: end-to-end scan ------------------------------------------
@@ -498,6 +513,16 @@ class SameCapture675(unittest.TestCase):
             sl.FFPROBE = old_probe
             sl._HEIF_STREAM_CACHE.clear()
         self.assertIsNotNone(sl.decode(heic, 240, 320, "rgb24"))
+        # empty/unusable stream map surfaces a feature flag counted in summary.txt
+        sl.FFPROBE = os.path.join(self.tmp, "missing-ffprobe-2")
+        sl._HEIF_STREAM_CACHE.clear()
+        try:
+            feat = scan.features({"path": heic, "kind": "image", "duration": 0}, None)
+            self.assertIsNone(feat["img"])
+            self.assertTrue(feat.get("heif_undecodable"))
+        finally:
+            sl.FFPROBE = old_probe
+            sl._HEIF_STREAM_CACHE.clear()
 
     def test_burst_guard_gate_stays_related(self):
         a, b = self.build_burst_case()
@@ -516,6 +541,7 @@ class SameCapture675(unittest.TestCase):
     def test_subsec_or_offset_missing_copy_still_groups(self):
         self.build_subsec_missing_case()
         self.build_offset_missing_case()
+        self.build_offset_conflict_case()
         r = scan_lib(self.lib, self.out)
         self.assertEqual(r.returncode, 0, r.stderr[-1000:])
         plan = plan_of(self.out)
@@ -524,6 +550,10 @@ class SameCapture675(unittest.TestCase):
         names = [{os.path.basename(m["path"]) for m in g["members"]} for g in sc]
         self.assertIn({"SUB_A.jpg", "SUB_B.jpg"}, names)
         self.assertIn({"OFF_A.jpg", "OFF_B.jpg"}, names)
+        # both offsets present and different: never a same-capture group
+        self.assertFalse(any({"DOFF_A.jpg", "DOFF_B.jpg"} <=
+                             {os.path.basename(m["path"]) for m in g["members"]} and
+                             g.get("same_capture") for g in plan["groups"]))
 
     def test_heif_ipma_flags_and_irot(self):
         src = os.path.join(self.tmp, "ipma_src.png")
@@ -699,6 +729,15 @@ class SameCaptureHelpers(unittest.TestCase):
         self.assertIsNone(scan._same_capture_key(dict(base, cid=None)))
         self.assertIsNone(scan._same_capture_key(dict(base, model="")))
         self.assertIsNone(scan._same_capture_key(dict(base, dto="")))
+        # strict ContentIdentifier: MediaGroupUUID fallback alone never qualifies
+        self.assertIsNone(scan._same_capture_key(dict(base, cid="MG-1", content_identifier=None)))
+        self.assertEqual(scan._same_capture_key(dict(base, cid="MG-1", content_identifier="CID-1"))[0],
+                         "CID-1")
+        # capture_offset (OffsetTimeOriginal only) drives the key when present
+        self.assertEqual(scan._same_capture_key(dict(base, dto_offset=-180, capture_offset=None))[2],
+                         None)
+        self.assertEqual(scan._same_capture_key(dict(base, dto_offset=300, capture_offset=-180))[2],
+                         -180)
 
 
 if __name__ == "__main__":

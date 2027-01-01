@@ -403,7 +403,12 @@ never moved. Orphans (a JPEG-in-`.heic` with no same-ID partner) are never candi
 The DateTimeOriginal UTC offset must match when both sides have one, but a copy that
 lost OffsetTimeOriginal (or SubSecTimeOriginal on only one side) still becomes a
 candidate and the visual check decides; two different non-empty subseconds are a
-burst/retake veto (both present and different).
+burst/retake veto (both present and different). The candidate key uses the strict
+Apple `ContentIdentifier` (not the `MediaGroupUUID` Live fallback) and the capture
+offset comes only from `DateTimeOriginal`'s offset / `OffsetTimeOriginal` (writer
+clock tags `OffsetTime`/`OffsetTimeDigitized` are not used). If ffprobe exposes no
+HEIF item streams for a tiled/multi-stream file, decode fails closed and
+`summary.txt` reports `HEIC not decodable: N` instead of silently comparing a tile.
 
 Decoding the HEIC side matters for this class: iPhone 17 / iOS 26 HEIC files are
 multi-stream HEIF containers (primary Tile Grid 5712x4284, gray 2856x2142 grid, Main 10

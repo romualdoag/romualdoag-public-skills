@@ -662,8 +662,14 @@ def build_units(files):
 
 
 def live_cid(m):
-    """Apple ContentIdentifier of an exiftool row, or None."""
+    """Apple ContentIdentifier (or MediaGroupUUID fallback) for Live pairing, or None."""
     v = ml.tag(m, "ContentIdentifier", "MediaGroupUUID")
+    return str(v) if v not in (None, "") else None
+
+
+def content_identifier(m):
+    """Strict Apple ContentIdentifier (no MediaGroupUUID fallback) for same-capture."""
+    v = ml.tag(m, "ContentIdentifier")
     return str(v) if v not in (None, "") else None
 
 
@@ -1124,11 +1130,17 @@ def describe(u, meta):
         dur = ffprobe_duration(u["path"])
     dto_raw = ml.tag(m, "ExifIFD:DateTimeOriginal", "DateTimeOriginal", "Keys:CreationDate")
     dto = ml.parse_dt(dto_raw)
-    dto_off = dto[1] if dto else None
+    # capture_offset: only DateTimeOriginal's own offset / OffsetTimeOriginal
+    # (used by same-capture key); dto_offset keeps the broader fallback for the
+    # rest of the pipeline (OffsetTimeDigitized/OffsetTime describe writer clock).
+    cap_off = dto[1] if dto else None
+    if cap_off is None:
+        cap_off = _offset_minutes(ml.tag(
+            m, "ExifIFD:OffsetTimeOriginal", "OffsetTimeOriginal"))
+    dto_off = cap_off
     if dto_off is None:
         dto_off = _offset_minutes(ml.tag(
-            m, "ExifIFD:OffsetTimeOriginal", "OffsetTimeOriginal",
-            "ExifIFD:OffsetTimeDigitized", "OffsetTimeDigitized",
+            m, "ExifIFD:OffsetTimeDigitized", "OffsetTimeDigitized",
             "ExifIFD:OffsetTime", "OffsetTime"))
     u.update({
         "w": w, "h": h, "pixels": w * h, "duration": dur,
@@ -1138,9 +1150,9 @@ def describe(u, meta):
         "transcoded": ml.is_transcoded(m),
         "make": str(ml.tag(m, "Make") or ""), "model": str(ml.tag(m, "Model") or ""),
         "dto": dto[0].isoformat(sep=" ") if dto else "",
-        "dto_offset": dto_off,
+        "dto_offset": dto_off, "capture_offset": cap_off,
         "subsec": str(ml.tag(m, "SubSecTimeOriginal") or ""),
-        "cid": live_cid(m),
+        "cid": live_cid(m), "content_identifier": content_identifier(m),
         "gps": bool(ml.tag(m, "GPSLatitude")),
         "meta_score": sum(bool(x) for x in (dto, ml.tag(m, "GPSLatitude"), ml.tag(m, "Make"),
                                              ml.tag(m, "Model"), ml.tag(m, "LensModel"))),
@@ -1188,6 +1200,8 @@ def features(u, cache, min_age_s=0):
     if u["kind"] == "image":
         h = sl.image_hashes(u["path"])
         f = {"img": list(h) if h else None}
+        if f["img"] is None and ext(u["path"]) in ("heic", "heif") and sl.heif_undecodable(u["path"]):
+            f["heif_undecodable"] = True
     else:
         vh = sl.video_hashes(u["path"], u["duration"])
         f = {"vid": [list(x) if x else None for x in vh]}
@@ -3018,12 +3032,16 @@ def rank_group(group_units, refs, same_capture=False):
 def _same_capture_key(u):
     if u.get("kind") != "image":
         return None
-    cid = u.get("cid")
+    # Strict Apple ContentIdentifier when describe() provided it; plain test
+    # dicts that only carry `cid` keep working. A MediaGroupUUID alone is never
+    # enough for same-capture (it identifies a Live pair, not a capture).
+    cid = u["content_identifier"] if "content_identifier" in u else u.get("cid")
     dto = u.get("dto")
     model = re.sub(r"\s+", " ", str(u.get("model") or "").strip()).casefold()
     if not cid or not dto or not model:
         return None
-    return (str(cid), str(dto), u.get("dto_offset"), model)
+    off = u["capture_offset"] if "capture_offset" in u else u.get("dto_offset")
+    return (str(cid), str(dto), off, model)
 
 
 def _rot_dims(dims, rot):
@@ -4610,12 +4628,15 @@ def _main():
     sc_groups = [g for g in out_groups if g.get("same_capture")]
     sc_losers = [m for g in sc_groups for m in g["members"] if not m["keep"]]
     sc_bytes = sum(m["size"] for m in sc_losers)
+    heif_bad = sum(1 for u in units if (u.get("feat") or {}).get("heif_undecodable"))
     lines = [f"scanned: {len(files)} files, {len(units)} media units ({n_img} "
              f"images, {n_vid} videos)",
              f"duplicate groups: {len(out_groups)} (exact {sum(g['tier'] == 'exact' for g in out_groups)}, "
              f"same content {sum(g['tier'] == 'same' for g in out_groups)})",
              f"same-capture low-res copies: {len(sc_groups)} groups ({len(sc_losers)} files, "
              f"{sc_bytes / 1e9:.2f} GB)",
+             *([f"HEIC not decodable: {heif_bad} (ffprobe exposes no HEIF item streams for "
+                f"tiled/multi-stream files; upgrade ffmpeg/ffprobe)"] if heif_bad else []),
              f"to quarantine after approval: {n_q} files, {freed / 1e6:.1f} MB",
              space_can_free(out_groups),
              *related_summary_lines(rel, a["related_detail"], csv_rows=len(rel_csv_rows),
