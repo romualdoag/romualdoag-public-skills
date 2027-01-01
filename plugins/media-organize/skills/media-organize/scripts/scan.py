@@ -713,6 +713,52 @@ def build_reset_clusters(planned, meta):
     return out
 
 
+def split_title_collisions(planned, meta, roots):
+    """#676: units sharing one Takeout `title` with different (or missing) EXIF dates.
+
+    A Takeout `title` is a display/file name, not a capture id: unrelated photos
+    can share it. Such a collision must never merge units or let one unit
+    inherit the other's date. Files whose own EXIF DateTimeOriginal (+offset)
+    and own JSON agree keep their per-file evidence; colliding units stay
+    separate and carry an informational flag (listed in review.csv). A unit
+    without EXIF in a shared-title group is included too (its JSON must not
+    date it from the shared title). Returns the list of collision groups (each
+    a list of units) so the summary counts collisions, not files.
+    """
+    groups = defaultdict(list)
+    for g in planned:
+        tj = g.get("takeout")
+        if not tj:
+            continue
+        title = ml.read_takeout_title(tj)
+        if not title:
+            continue
+        m = meta.get(os.path.abspath(g["main"]), {})
+        r = ml.parse_dt(ml.tag(m, "ExifIFD:DateTimeOriginal", "DateTimeOriginal"))
+        when = r[0] if (r and not ml.is_bad_date(r[0])) else None
+        scope = ml.album_key(g["dir"], roots)
+        if scope is None:
+            scope = os.path.normcase(os.path.abspath(g["dir"]))
+        groups[(scope, ml.takeout_family_key(title))].append((g, when))
+    collided = []
+    for _key, xs in sorted(groups.items(), key=lambda kv: str(kv[0])):
+        if len(xs) < 2:
+            continue
+        times = [t for _g, t in xs if t is not None]
+        # Same EXIF instant on every member: no collision to split. A missing
+        # EXIF date on any member keeps the group flagged (no evidence that it
+        # is the same capture), and two different EXIF dates always do.
+        if len(times) == len(xs) and max(times) - min(times) <= dt.timedelta(seconds=2):
+            continue
+        tile = ("%s by %d units with different EXIF dates - kept separate, "
+                "per-file date kept" % (ml.TITLE_COLLISION_PREFIX, len(xs)))
+        for g, _t in xs:
+            if not any(str(f).startswith(ml.TITLE_COLLISION_PREFIX) for f in g["date"]["flags"]):
+                g["date"]["flags"].append(tile)
+        collided.append([g for g, _t in xs])
+    return collided
+
+
 def main():
     ml.fix_stdio()
     a = parse_args(sys.argv[1:])
@@ -1045,6 +1091,8 @@ def main():
             print("resume: cannot compact %s (%s) - resuming still works" % (JOURNAL_NAME, exc),
                   file=sys.stderr)
 
+    title_split = split_title_collisions(planned, meta, roots)
+
     # ---- names -----------------------------------------------------------------
     buckets = defaultdict(list)
     review = []
@@ -1331,7 +1379,15 @@ def main():
     lines = [f"files scanned: {len(files)}   groups (photo/video + sidecars): {len(planned)}",
              f"operations: {len(ops)}   ignored: {len(others)}",
              "status: " + ", ".join(f"{k}={v}" for k, v in st_c.most_common()),
-             "date source: " + ", ".join(f"{k}={v}" for k, v in src_c.most_common()),
+             "date source: " + ", ".join(f"{k}={v}" for k, v in src_c.most_common())]
+    n_kq = sum(1 for g in planned
+               if any(str(f).startswith(ml.KEYS_QT_RESOLVED_PREFIX)
+                      for f in g["date"].get("flags", [])))
+    if n_kq:
+        lines.append(f"date conflicts resolved: {n_kq} (keys vs quicktime)")
+    if title_split:
+        lines.append(f"title collisions split: {len(title_split)}")
+    lines += [
              f"groups with sequence suffix (same second): {seq}",
              tfolders_line,
              f"review needed: {len(review)} (see review.csv)",

@@ -188,6 +188,16 @@ they were copied from and are never chosen while that origin has a valid candida
 - GPS converted with an offset derived from GPS itself -> `camera` (it equals the
   camera clock by construction).
 
+**Keys vs QuickTime (#676):** `Keys:CreationDate` carries the Apple capture clock
+and an explicit offset. When it exists with an offset and `QuickTime:CreateDate`
+disagrees by more than 2 min and the gap is not a whole/quarter-hour UTC/local
+offset (e.g. a re-encode/share timestamp ~30 h later, identical across all
+Track/Media dates), `Keys:CreationDate` wins; QuickTime and any filename matching
+that re-encode time cannot outvote it by consensus. The conflict is recorded
+(`resolved: Keys:CreationDate preferred over QuickTime CreateDate ...`) and
+counted in `summary.txt` as `date conflicts resolved: N (keys vs quicktime)`.
+Whole-hour/quarter-hour gaps keep the existing `conflict: timezone?` review.
+
 **Consensus:** when >= 2 independent **origins** agree (±2 min) against the
 first-priority source, and more origins agree with them than with it, they win
 (e.g. Apple Photos interpreted a phone's local QuickTime time as UTC and wrote an
@@ -302,6 +312,18 @@ be checked without a time-zone database (stdlib only), and the same difference a
 camera left on another zone. The implied offset is appended to the flag
 (`camera clock - photoTakenTime = +04:00 (a trip abroad? not verifiable)`) so the user can
 approve it quickly. Never guess.
+
+## Takeout title collisions (#676)
+
+The Takeout `title` field is a display/file name, not a capture id: unrelated
+photos can share it (e.g. both titled `2025-05-10.jpg`). Two units with the same
+folded Takeout title (same folder/album scope) and different EXIF
+`DateTimeOriginal` dates stay separate units; each keeps its own EXIF+JSON date
+(a file whose own EXIF DateTimeOriginal and own JSON agree never inherits a
+title sibling's date, and title collisions cannot override per-file evidence).
+They carry a `title collision: Takeout title shared by N units ...` flag,
+appear in `review.csv`, and are counted in `summary.txt` as
+`title collisions split: N`.
 
 ## Sidecar pairing verification (#595)
 

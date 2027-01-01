@@ -5,7 +5,7 @@ license: MIT
 compatibility: Any agent that can run shell commands. Requires python3 and ffmpeg/ffprobe (with libx264); optional exiftool (recommended), mediainfo, untrunc, PhotoRec/TestDisk, ddrescue, jpeginfo, pngcheck, heic-decode capability (scripts/check_prereqs.sh checks them). --apple check needs macOS + swift.
 metadata:
   author: romualdoag
-  version: "2.0.16"
+  version: "2.0.17"
   repository: https://github.com/romualdoag/romualdoag-public-skills
 ---
 
@@ -83,7 +83,7 @@ Mac/iPhone. `--full` decodes the whole file (default: first 10 minutes).
 no decode for still images with clean structural checks (videos, audio and
 suspect files still decode fully, so verdicts are unchanged). `--json` prints
 the machine-readable object instead of the human summary.
-Decoder stderr is classified: muxer/probe noise (null-muxer non-monotonic dts, `[mjpeg] overread` with exit 0 and intact SOI/EOI, HEIC alphamerge retried with `-map 0:v:0`) is informational and kept in `decode_lines`/`decode_warnings`; only real decoder lines make `DECODE_ERRORS` (the strict check is named in the verdict). `decode_lines` stores the first 8 unique scrubbed lines; an audio-only error adds the copy-video/re-encode-audio recipe.
+Decoder stderr is classified: muxer/probe noise (null-muxer non-monotonic dts, `[mjpeg] overread` with exit 0 and intact SOI/EOI, HEIC alphamerge retried with `-map 0:v:0`) is informational and kept in `decode_lines`/`decode_warnings`; only real decoder lines make `DECODE_ERRORS` (the strict check is named in the verdict). The classification lives in the shared medialib copy (`scripts/medialib.py`) and is shared with media-convert, so both skills give the same broken/benign answer for the same stderr. `decode_lines` stores the first 8 unique scrubbed lines; an audio-only error adds the copy-video/re-encode-audio recipe.
 
 The last line is `VERDICT: <CODE>`. Pick the playbook:
 

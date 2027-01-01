@@ -112,6 +112,10 @@ unit and never date it - the unit date stays the original's. Anything left
 without a json is warned about (counts, never filenames) instead of guessed.
 
 Separate units, always:
+- Takeout JSONs sharing one `title` whose files have different EXIF
+  `DateTimeOriginal` dates (title collision, #676): each keeps its own
+  EXIF+JSON date and a `title collision` flag; `title collisions split: N` in
+  the summary;
 - same stem + different Live IDs;
 - same stem + evidence times beyond tolerance (or missing on either side, unless E1a/E1c/E3);
 - same stem + different media kinds without a Live ID / RAW relation

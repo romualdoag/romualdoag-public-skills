@@ -95,29 +95,17 @@ _ZERO_SUSPECT = 0.05
 # case) and so does audio (cheap, and bit damage is only visible in decode).
 STILL_SIGS = {"jpeg", "png", "gif", "tiff", "heic", "avif", "webp", "bmp"}
 
-# Decoder stderr classification (REPAIR-DECODE-FP #571): only real decoder
-# failures are DECODE_ERRORS. The record keeps the first lines (deduplicated,
-# truncated, scrubbed) so repair-list.csv/report can be triaged without a
-# second ffmpeg pass.
-DECODE_LINES_MAX = 8
-DECODE_LINE_CHARS = 300
-DECODE_STRICTNESS = "-err_detect crccheck+bitstream+buffer"
-# Muxer/probe-only noise: the null muxer complaining about equal consecutive
-# dts on playable multi-stream files, ffmpeg's auto-inserted alphamerge filter
-# on HEIC stills whose auxiliary layer differs by a pixel, and the mjpeg
-# decoder walking embedded preview data (only benign with exit 0 and SOI/EOI).
-MUXER_DTS_RE = re.compile(
-    r"^\[(?:out#[^\]\s]*/)?null @ 0xADDR\] .*non monotonically increasing dts to muxer\b")
-ALPHAMERGE_RE = re.compile(
-    r"^\[Parsed_alphamerge_\d+ @ 0xADDR\] Input frame sizes do not match\b")
-MJPEG_OVERREAD_RE = re.compile(r"^\[mjpeg @ 0xADDR\] overread \d+\b")
-# Decoder tags whose errors mean only the audio stream is damaged (video
-# decoded cleanly -> copy video, re-encode audio).
-AUDIO_DECODERS = {
-    "aac", "aac_at", "aac_fixed", "ac3", "eac3", "alac", "dca", "truehd",
-    "flac", "mp3", "mp3adu", "mp3adufloat", "mp3float", "mp3on4",
-    "mp3on4float", "opus", "libopus", "vorbis", "libvorbis", "wmav1", "wmav2",
-}
+# Decoder stderr classification (REPAIR-DECODE-FP #571): shared with
+# media-convert (CONV-DECODE-NOISE #674) from medialib so both skills give the
+# same broken/benign answer for the same ffmpeg stderr. Aliases keep the
+# historical diagnose.py names used by tests and callers.
+DECODE_LINES_MAX = ml.DECODE_LINES_MAX
+DECODE_LINE_CHARS = ml.DECODE_LINE_CHARS
+DECODE_STRICTNESS = ml.DECODE_STRICTNESS
+MUXER_DTS_RE = ml.MUXER_DTS_RE
+ALPHAMERGE_RE = ml.ALPHAMERGE_RE
+MJPEG_OVERREAD_RE = ml.MJPEG_OVERREAD_RE
+AUDIO_DECODERS = ml.AUDIO_DECODERS
 
 
 def run(cmd, timeout=600):
@@ -381,132 +369,15 @@ def decode_test(path, full, map_first=False):
     return rc, lines
 
 
-def _scrub_decode(line, path):
-    """Scrub addresses and the diagnosed path (ffmpeg may echo it) for storage."""
-    line = _scrub(line)
-    if path:
-        for p in (path, os.path.abspath(path)):
-            if p:
-                line = line.replace(p, "FILE")
-    return line
-
-
-def _decode_lines_store(lines, max_n=DECODE_LINES_MAX):
-    """First max_n unique lines, each truncated (stable across runs/OS)."""
-    out, seen = [], set()
-    for line in lines or []:
-        line = (line or "").strip()[:DECODE_LINE_CHARS]
-        if not line or line in seen:
-            continue
-        seen.add(line)
-        out.append(line)
-        if len(out) >= max_n:
-            break
-    return out
-
-
-def _line_decoder(line):
-    """Decoder tag of an ffmpeg log line (`[aac @ 0xADDR]`, `[aist#0:1/aac @ ...]`)."""
-    m = re.match(r"^\[([^\]\s]+) @ 0xADDR\]", line or "")
-    if not m:
-        return ""
-    tag = m.group(1)
-    if "/" in tag:
-        tag = tag.rsplit("/", 1)[1]
-    if tag.startswith("dec:"):
-        tag = tag[4:]
-    return tag
-
-
-def _jpeg_markers_ok(path, sig):
-    """SOI at the start and EOI at the end (JPEG); embedded JPEG for HEIC/AVIF.
-
-    The `[mjpeg] overread` line is only informational when ffmpeg exits 0 and
-    the markers prove the main image (or the embedded preview) is intact
-    (REPAIR-DECODE-FP #571).
-    """
-    try:
-        if sig == "jpeg":
-            if os.path.getsize(path) < 4:
-                return False
-            with open(path, "rb") as f:
-                if f.read(2) != b"\xff\xd8":
-                    return False
-                f.seek(-2, os.SEEK_END)
-                return f.read(2) == b"\xff\xd9"
-        seen_soi, prev = False, b""
-        with open(path, "rb") as f:
-            while True:
-                chunk = f.read(1 << 20)
-                if not chunk:
-                    return False
-                data = prev + chunk
-                if not seen_soi:
-                    i = data.find(b"\xff\xd8")
-                    if i < 0:
-                        prev = data[-1:]
-                        continue
-                    seen_soi = True
-                    data = data[i + 2:]
-                if b"\xff\xd9" in data:
-                    return True
-                prev = data[-1:]
-    except OSError:
-        return False
-
-
-def _audio_only_errors(lines):
-    """True when every tagged line is from an audio decoder (video clean)."""
-    tags = [_line_decoder(l) for l in lines]
-    audio = [t for t in tags if t in AUDIO_DECODERS or t.startswith("pcm_")]
-    other = [t for t in tags if t and t not in AUDIO_DECODERS
-             and not t.startswith("pcm_")]
-    return bool(audio) and not other
-
-
-def classify_decode_lines(lines, rc, sig, path):
-    """Split scrubbed stderr lines into (real, benign, classes).
-
-    Real decoder-origin lines stay errors; muxer/probe-only noise is benign.
-    An overread line is benign only with exit 0 AND intact SOI/EOI markers.
-    A non-zero exit with no real line is never OK (synthetic error line).
-    """
-    real, benign, classes = [], [], {}
-    overread_ok = rc == 0 and _jpeg_markers_ok(path, sig)
-    for line in lines or []:
-        if MUXER_DTS_RE.search(line):
-            benign.append(line)
-            kind = "muxer_dts"
-        elif ALPHAMERGE_RE.search(line):
-            benign.append(line)
-            kind = "alphamerge"
-        elif MJPEG_OVERREAD_RE.search(line) and overread_ok:
-            benign.append(line)
-            kind = "mjpeg_overread"
-        else:
-            real.append(line)
-            kind = "decoder"
-        classes[kind] = classes.get(kind, 0) + 1
-    if rc != 0 and not real:
-        real = list(lines) or ["ffmpeg exited with code %s" % rc]
-        classes = {"decoder": len(real)}
-        benign = []
-    return real, benign, {k: v for k, v in classes.items() if v}
-
-
-def _scrub(line):
-    """Replace volatile ffmpeg tokens (decoder context addresses) with a placeholder.
-
-    Journals (scan.py diagnose.jsonl) must be byte-identical across runs,
-    so raw `[mjpeg @ 0x...]` pointers can never be stored. Called on every
-    stored decoder/ffprobe line. glibc printf %p yields `0x...`, but Windows
-    MSVC printf %p has no 0x prefix (`[h264 @ 000001EF0211E140]`): both
-    normalize to 0xADDR so resume/--jobs journals match on every OS.
-    Idempotent: already-scrubbed 0xADDR is left alone.
-    """
-    line = re.sub(r"0[xX](?!ADDR\b)[0-9a-fA-F]+", "0xADDR", line)
-    return re.sub(r"(\[[^\s\[\]@]+ @ )(?:0[xX])?[0-9a-fA-F]{4,}(?![0-9a-fA-F])",
-                  r"\g<1>0xADDR", line)
+# Classification helpers live in shared/medialib.py (#571/#674): alias them
+# under the historical diagnose.py names so tests/imports stay stable.
+_scrub = ml.decode_scrub
+_scrub_decode = ml.decode_scrub_line
+_decode_lines_store = ml.decode_lines_store
+_line_decoder = ml.decode_line_decoder
+_jpeg_markers_ok = ml.decode_jpeg_markers_ok
+_audio_only_errors = ml.decode_audio_only_errors
+classify_decode_lines = ml.classify_decode_lines
 
 
 def apple_playable(path):

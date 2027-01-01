@@ -14,7 +14,7 @@ First match wins, top to bottom. Source of truth: the decision logic in `scripts
 | N6 | never | `view_ids_available` (non-empty), Stereo 3D side data, or a `vexu` tag (best effort, unverified on real files) |
 | N7 | never | avg frame rate > 61 |
 | N8 | never | `ContentIdentifier` present (not N4) |
-| R1 | repair-first | probe fails, no video, or full decode writes to stderr |
+| R1 | repair-first | probe fails, no video, or full decode writes a real decoder error to stderr (benign muxer/probe noise is informational, shared classification with media-repair #571/#674) |
 | K1 | keep | video, tag, container and all audio/subtitles already compliant |
 | V1 | review | lossless/mezzanine master (waive: `--allow-lossy-from-master`) |
 | V2 | review | data stream other than `tmcd`, attachment, extra video/cover art, unknown subtitle codec (waive: `--drop-data-streams`) |

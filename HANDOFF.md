@@ -1,4 +1,4 @@
-# HANDOFF - START HERE (state as of 2026-12-26, main 2a352438)
+# HANDOFF - START HERE (state as of 2027-01-01, main 825b8495)
 
 Any agent/model: read this file, then `AGENTS.md` (contract), `plan/DECISIONS.md` (every user
 decision, do not re-ask), `plan/ROADMAP.md` (path to release and post-backlog), `plan/PITFALLS.md` (mistakes already
@@ -13,6 +13,22 @@ Goal: portable Agent Skills (open `SKILL.md` format) that consolidate several pe
 libraries (Apple Photos exports with `.xmp`, iCloud, Google Takeout, old backups) into one
 deduplicated, correctly dated, screened and standardised library. Repo is PUBLIC:
 github.com/romualdoag/romualdoag-public-skills.
+
+**Release 2.0.17 (2027-01-01):** all seven skills are at 2.0.17. **#674**
+(media-convert): full-decode scan gate and post-encode apply gate reuse the
+media-repair stderr classification now shared in `shared/medialib.py`
+(`classify_decode_lines`, #571); null-muxer non-monotonic dts and the other
+benign #571 classes become `decode_warnings` + informational flags (visible in
+`report.html`/`review.csv`), never R1; real decoder errors still R1/rejected;
+plans without these lines stay byte-identical; cross-skill test proves convert
+and repair agree on the same fixtures. **#676** (media-organize):
+`Keys:CreationDate` (offset) wins over `QuickTime:CreateDate`/Track/Media when
+the gap is >2 min and not a whole/quarter-hour offset (resolved conflict flag +
+`date conflicts resolved: N (keys vs quicktime)`, consensus no longer picks the
+re-encode timestamp); Takeout title collisions with different EXIF dates stay
+separate units with per-file EXIF+JSON date and a flag (`title collisions
+split: N`). Gates: convert + organize + repair suites, check_repo,
+sync_shared --check, evals/check.sh, privacy grep, `claude plugin validate`.
 
 **Release 2.0.16 (2026-12-26):** all seven skills are at 2.0.16. **#671**
 (media-convert): the metadata parity allowlist accepts the exact
